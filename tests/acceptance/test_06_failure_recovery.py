@@ -148,6 +148,7 @@ def test_acc_06_pg16_full_encrypted_backup_destroy_restore_and_post_recovery(tmp
         )
 
     # 2. Take native pg_dump -Fc -> encrypt via Fernet + SHA-256
+    import os
     import shutil
     from urllib.parse import urlparse, urlunparse
 
