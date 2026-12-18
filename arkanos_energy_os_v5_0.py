@@ -89,6 +89,7 @@ from data_platform import (
 from db_layer import (
     db_backend_info,
     db_bool,
+    is_db_unavailable_error,
     is_integrity_error,
     is_pg_conn,
     is_postgres_url,
@@ -344,6 +345,36 @@ def now_m() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+def _parse_ts(val) -> datetime:
+    """Parse SQLite string timestamps or PostgreSQL TIMESTAMPTZ datetime objects into naive local/UTC datetime."""
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None)
+    s = str(val or "").strip()
+    if not s:
+        raise ValueError("empty timestamp")
+    s_clean = s.replace("T", " ").rstrip("Z")
+    # Strip timezone offset suffix if present (e.g. +00:00)
+    for sep in ("+",):
+        if sep in s_clean[10:]:
+            s_clean = s_clean[: s_clean.index(sep, 10)]
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s_clean[:26], fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"unsupported timestamp format: {s!r}")
+
+
+def _json_dict(val) -> dict:
+    """Normalize PostgreSQL JSONB dicts and SQLite JSON text into a Python dict safely."""
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str) and val.strip():
+        parsed = json.loads(val)
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
 def mask_account_ref(ref: Optional[str]) -> str:
     cleaned = (ref or "").strip()
     if not cleaned:
@@ -356,7 +387,7 @@ def _audit_hash(
     prev: str, actor: str, action: str, entity: str, entity_id: str, details_json, created_at
 ) -> str:
     if isinstance(details_json, (dict, list)):
-        det_str = json.dumps(details_json, ensure_ascii=False, sort_keys=True)
+        det_str = json.dumps(details_json, ensure_ascii=False, sort_keys=True, default=str)
     else:
         det_str = str(details_json)
     created_str = _utc_ts_str(created_at) if isinstance(created_at, datetime) else str(created_at)
@@ -369,10 +400,10 @@ def log_audit(conn: sqlite3.Connection, actor: str, action: str, entity: str, en
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     if is_pg_conn(conn):
-        details_json = json.dumps(details, ensure_ascii=False, sort_keys=True)
+        details_json = json.dumps(details, ensure_ascii=False, sort_keys=True, default=str)
         created = _utc_ts_str()
     else:
-        details_json = json.dumps(details, ensure_ascii=False)
+        details_json = json.dumps(details, ensure_ascii=False, default=str)
         created = now_s()
     last = conn.execute("SELECT row_hash FROM audit_logs WHERE row_hash IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     prev = last["row_hash"] if last else ""
@@ -450,9 +481,11 @@ def _check_idempotency(
     req_hash = _request_hash(payload_obj)
     if row["user_id"] != user_id or row["endpoint"] != endpoint or row["request_hash"] != req_hash:
         raise HTTPException(status_code=409, detail="مفتاح التكرار مستخدم سابقاً لعملية أو بيانات مختلفة")
+    raw_resp = row["response_json"]
+    content_obj = raw_resp if isinstance(raw_resp, (dict, list)) else json.loads(raw_resp)
     return JSONResponse(
         status_code=row["status_code"],
-        content=json.loads(row["response_json"]),
+        content=content_obj,
         headers={"X-Idempotent-Replay": "true"},
     )
 
@@ -475,7 +508,7 @@ def _save_idempotency(
         """INSERT INTO idempotency_keys
            (idempotency_key, user_id, endpoint, request_hash, status_code, response_json, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (key, user_id, endpoint, _request_hash(payload_obj), status_code, json.dumps(response_body, ensure_ascii=False), now_s()),
+        (key, user_id, endpoint, _request_hash(payload_obj), status_code, json.dumps(response_body, ensure_ascii=False, default=str), now_s()),
     )
 
 
@@ -980,7 +1013,23 @@ async def security_middleware(request: Request, call_next):
             },
             headers={"X-Correlation-ID": corr_id, "X-Arkanos-Read-Only": "true"},
         )
-    resp = await call_next(request)
+    try:
+        resp = await call_next(request)
+    except Exception as exc:
+        if is_db_unavailable_error(exc):
+            logger.exception("Database unavailable during request %s %s", request.method, request.url.path)
+            METRICS_COUNTERS["server_5xx_errors"] += 1
+            resp = JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "قاعدة البيانات غير متاحة مؤقتاً — يرجى المحاولة لاحقاً",
+                    "error_code": "DATABASE_UNAVAILABLE",
+                    "correlation_id": corr_id,
+                },
+                headers={"X-Correlation-ID": corr_id},
+            )
+        else:
+            raise
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     route_key = f"{request.method} {request.url.path}"
     METRICS_TOTAL_REQUESTS += 1
@@ -1397,9 +1446,12 @@ def add_maintenance(m: MaintIn, user: dict = Depends(require_role("holding_ceo",
         )
         mid = c.lastrowid
         if m.service_type == "OIL_CHANGE" and D(m.hours_at_service) > ZERO:
+            hrs_val = float(D(m.hours_at_service))
             conn.execute(
-                "UPDATE trucks SET last_service_hours = ?, operating_hours = MAX(operating_hours, ?) WHERE plate_number = ?",
-                (float(D(m.hours_at_service)), float(D(m.hours_at_service)), plate),
+                "UPDATE trucks SET last_service_hours = ?, "
+                "operating_hours = CASE WHEN operating_hours > ? THEN operating_hours ELSE ? END "
+                "WHERE plate_number = ?",
+                (hrs_val, hrs_val, hrs_val, plate),
             )
         log_audit(conn, user["username"], "CREATE_MAINTENANCE", "maintenance", mid, {"plate": plate, "cost": float(cost)})
     return {"message": "تم تسجيل الصيانة"}
@@ -1585,7 +1637,7 @@ def _extract_snapshot_rates(snapshot_json: Optional[str], fallback_rates: dict[s
     if not snapshot_json:
         return fallback_rates
     try:
-        parsed = json.loads(snapshot_json)
+        parsed = snapshot_json if isinstance(snapshot_json, dict) else json.loads(snapshot_json)
         if isinstance(parsed, dict):
             raw_rates = parsed.get("rates") if isinstance(parsed.get("rates"), dict) else parsed
             return {k: D(v) for k, v in raw_rates.items()}
@@ -1876,10 +1928,10 @@ def _build_payment_filter_sql(
         clauses.append("supplier_id = ?")
         args.append(supplier_id)
     if date_from:
-        clauses.append("substr(created_at, 1, 10) >= ?")
+        clauses.append("substr(CAST(created_at AS TEXT), 1, 10) >= ?")
         args.append(date_from[:10])
     if date_to:
-        clauses.append("substr(created_at, 1, 10) <= ?")
+        clauses.append("substr(CAST(created_at AS TEXT), 1, 10) <= ?")
         args.append(date_to[:10])
     return " AND ".join(clauses), args
 
@@ -2501,7 +2553,7 @@ def finance_data(display: Currency = "USD", user: dict = Depends(require_role("h
 
         deals = conn.execute("SELECT * FROM deals WHERE is_qualified = 1 AND docs_stage != 'CANCELLED'").fetchall()
         flow_rows = conn.execute(
-            f"""SELECT substr(p.created_at, 1, 7) AS month, p.currency, p.direction, SUM(p.amount_minor) AS total_minor
+            f"""SELECT substr(CAST(p.created_at AS TEXT), 1, 7) AS month, p.currency, p.direction, SUM(p.amount_minor) AS total_minor
                 FROM payments p
                 WHERE {EFFECTIVE_LEDGER_FILTER}
                 GROUP BY 1, 2, 3
@@ -2554,8 +2606,8 @@ def finance_data(display: Currency = "USD", user: dict = Depends(require_role("h
             continue
         due_source = "contractual" if d["due_date"] else f"default_{RECEIVABLE_DUE_DAYS}d"
         try:
-            created_date = datetime.strptime(d["created_at"], "%Y-%m-%d %H:%M").date()
-            due = date.fromisoformat(d["due_date"]) if d["due_date"] else created_date + timedelta(days=RECEIVABLE_DUE_DAYS)
+            created_date = _parse_ts(d["created_at"]).date()
+            due = date.fromisoformat(str(d["due_date"])[:10]) if d["due_date"] else created_date + timedelta(days=RECEIVABLE_DUE_DAYS)
             age = max(0, (today - created_date).days)
             days_past_due = (today - due).days
         except (TypeError, ValueError):
@@ -2865,8 +2917,8 @@ def alerts(user: dict = Depends(get_current_user)):
         # 3. Delayed transit (> TRANSIT_ALERT_HOURS, default 72h)
         for r in conn.execute("SELECT id, truck_plate, created_at FROM trips WHERE trip_status = 'IN_TRANSIT'").fetchall():
             try:
-                hrs = (now - datetime.strptime(r["created_at"], "%Y-%m-%d %H:%M")).total_seconds() / 3600
-            except ValueError:
+                hrs = (now - _parse_ts(r["created_at"])).total_seconds() / 3600
+            except (TypeError, ValueError):
                 continue
             if hrs > TRANSIT_ALERT_HOURS:
                 add("medium", "رحلة متأخرة", f"الرحلة #{r['id']} ({r['truck_plate']}) في الطريق منذ {int(hrs)} ساعة",
@@ -2884,8 +2936,8 @@ def alerts(user: dict = Depends(get_current_user)):
         for d in conn.execute("SELECT * FROM deals WHERE is_qualified = 1 AND docs_stage != 'CANCELLED'").fetchall():
             if q2(D(d["volume"]) * D(d["unit_price"]) - D(d["paid_amount"])) > ZERO:
                 try:
-                    created_date = datetime.strptime(d["created_at"], "%Y-%m-%d %H:%M").date()
-                    due = date.fromisoformat(d["due_date"]) if d["due_date"] else created_date + timedelta(days=RECEIVABLE_DUE_DAYS)
+                    created_date = _parse_ts(d["created_at"]).date()
+                    due = date.fromisoformat(str(d["due_date"])[:10]) if d["due_date"] else created_date + timedelta(days=RECEIVABLE_DUE_DAYS)
                     if today > due:
                         overdue_ids.append(d["id"])
                 except (TypeError, ValueError):
@@ -2900,7 +2952,7 @@ def alerts(user: dict = Depends(get_current_user)):
             "SELECT entity_id, details_json FROM audit_logs WHERE action = 'CREATE_DEAL' AND created_at >= ?", (week,)
         ).fetchall():
             try:
-                if json.loads(r["details_json"]).get("override") is True:
+                if _json_dict(r["details_json"]).get("override") is True:
                     ovr_ids.append(r["entity_id"])
             except (TypeError, ValueError):
                 pass
@@ -2990,7 +3042,8 @@ def dashboard_data(display: Currency = "USD", user: dict = Depends(get_current_u
 
         def cur_map_dec(sql) -> dict[str, Decimal]:
             out: dict[str, Decimal] = {}
-            for cur, val in conn.execute(sql).fetchall():
+            for row in conn.execute(sql).fetchall():
+                cur, val = row[0], row[1]
                 out[cur] = q2(out.get(cur, ZERO) + D(val or 0))
             return out
 
@@ -3011,9 +3064,10 @@ def dashboard_data(display: Currency = "USD", user: dict = Depends(get_current_u
         deal_paid_d = cur_map_dec(f"SELECT currency, paid_amount FROM deals WHERE {live_deals}")
 
         comm_d: dict[str, Decimal] = {}
-        for cur, vol, mrg in conn.execute(
+        for row in conn.execute(
             f"SELECT currency, volume, commission_or_margin FROM deals WHERE is_qualified = 1 AND {live_deals}"
         ).fetchall():
+            cur, vol, mrg = row[0], row[1], row[2]
             comm_d[cur] = q2(comm_d.get(cur, ZERO) + (D(vol) * D(mrg)))
 
         moved_d = cur_map_dec("SELECT currency, amount FROM holding_transfers")
@@ -3023,11 +3077,13 @@ def dashboard_data(display: Currency = "USD", user: dict = Depends(get_current_u
         rate_rows = q("SELECT * FROM fx_rates ORDER BY currency")
 
         res_pc: dict[tuple[str, str], Decimal] = {}
-        for plate, cur, resv in conn.execute(
+        for row in conn.execute(
             f"SELECT truck_plate, currency, maintenance_reserve FROM trips WHERE {live_trips}"
         ).fetchall():
+            plate, cur, resv = row[0], row[1], row[2]
             res_pc[(plate, cur)] = q2(res_pc.get((plate, cur), ZERO) + D(resv or 0))
-        for plate, cur, cost in conn.execute("SELECT truck_plate, currency, cost FROM maintenance_logs").fetchall():
+        for row in conn.execute("SELECT truck_plate, currency, cost FROM maintenance_logs").fetchall():
+            plate, cur, cost = row[0], row[1], row[2]
             res_pc[(plate, cur)] = q2(res_pc.get((plate, cur), ZERO) - D(cost or 0))
 
     for t in trucks:

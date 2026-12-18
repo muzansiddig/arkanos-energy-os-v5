@@ -621,6 +621,10 @@ UI_HTML = """<!DOCTYPE html>
       </header>
 
       <main class="workspace">
+        <div id="readonly_freeze_banner" class="hidden" style="background:#FFF8E6;border:1px solid #C49230;color:#7C5810;padding:12px 16px;border-radius:12px;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:12px;font-weight:600;">
+          <span>وضع الصيانة (القراءة فقط): تم إيقاف إدخال العمليات المالية مؤقتاً للحفاظ على سلامة البيانات، مع استمرار التقارير وتصدير CSV.</span>
+          <span class="gold-badge">READ-ONLY FREEZE</span>
+        </div>
         <!-- ==================== 1. EXECUTIVE OVERVIEW ==================== -->
         <section id="view_overview" class="page-view active">
           <div class="page-head">
@@ -822,6 +826,16 @@ UI_HTML = """<!DOCTYPE html>
               <div class="tbl-wrap"><table><thead><tr><th>الحساب / البنك</th><th>النوع</th><th>العملة</th><th>الرصيد المؤكد / المتاح</th><th>التاريخ</th><th>الحالة</th></tr></thead><tbody id="tb_accounts"></tbody></table></div>
             </div>
           </div>
+          <div class="pnl" id="pnl_acct_transfer" style="margin-top:16px;">
+            <h2><span class="pnl-title-left"><span class="sec-ico"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg></span>تحويل داخلي بين الحسابات (Treasury Transfer · CEO)</span></h2>
+            <div class="r4">
+              <div class="fg"><label>من حساب</label><select id="tr_from"></select></div>
+              <div class="fg"><label>إلى حساب</label><select id="tr_to"></select></div>
+              <div class="fg"><label>المبلغ (بعملة الحساب المصدر)</label><input id="tr_amt" type="number" step="0.01" min="0.01" placeholder="0.00" /></div>
+              <div class="fg"><label>بيان التحويل</label><input id="tr_memo" placeholder="تغذية حساب / تحويل خزينة" /></div>
+            </div>
+            <button class="btn" onclick="executeAccountTransfer()">تنفيذ التحويل وترحيل القيد</button>
+          </div>
         </section>
 
         <!-- ==================== 6. RECEIVABLES & CASH FLOW ==================== -->
@@ -859,6 +873,7 @@ UI_HTML = """<!DOCTYPE html>
 
           <div class="subtabs" role="tablist">
             <button class="subtab active" data-sub="gl_tb" onclick="switchSubtab('view_gl', 'gl_tb', this)">ميزان المراجعة والتدقيق</button>
+            <button class="subtab" data-sub="gl_stmts" onclick="switchSubtab('view_gl', 'gl_stmts', this)">القوائم المالية (الدخل والميزانية)</button>
             <button class="subtab" data-sub="gl_coa" onclick="switchSubtab('view_gl', 'gl_coa', this)">دليل الحسابات والعملات</button>
             <button class="subtab" id="tab_gl_je" data-sub="gl_je" onclick="switchSubtab('view_gl', 'gl_je', this)">قيد يومي يدوي</button>
             <button class="subtab" data-sub="gl_periods" onclick="switchSubtab('view_gl', 'gl_periods', this)">الفترات المحاسبية</button>
@@ -870,6 +885,20 @@ UI_HTML = """<!DOCTYPE html>
             <div class="pnl">
               <h2><span class="pnl-title-left"><span class="sec-ico"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/></svg></span>ميزان المراجعة (Trial Balance)</span></h2>
               <div class="tbl-wrap"><table><thead><tr><th>العملة</th><th>رقم الحساب</th><th>اسم الحساب</th><th>التصنيف</th><th>مدين</th><th>دائن</th><th>الرصيد الصافي</th><th>بالدولار الوظيفي (مدين / دائن)</th></tr></thead><tbody id="tb_gl_tb"></tbody></table></div>
+            </div>
+          </div>
+
+          <div id="gl_stmts" class="subpanel">
+            <div class="kpis" id="gl_stmt_kpis"></div>
+            <div class="g2">
+              <div class="pnl">
+                <h2><span class="pnl-title-left">قائمة الدخل (Income Statement · USD)</span></h2>
+                <div class="tbl-wrap"><table><thead><tr><th>الحساب</th><th>البند</th><th>الرصيد (USD)</th></tr></thead><tbody id="tb_gl_is"></tbody></table></div>
+              </div>
+              <div class="pnl">
+                <h2><span class="pnl-title-left">الميزانية العمومية (Balance Sheet · USD)</span></h2>
+                <div class="tbl-wrap"><table><thead><tr><th>التصنيف</th><th>الحساب</th><th>الرصيد (USD)</th></tr></thead><tbody id="tb_gl_bs"></tbody></table></div>
+              </div>
             </div>
           </div>
 
@@ -1141,7 +1170,7 @@ UI_HTML = """<!DOCTYPE html>
           <div id="sec_audit" class="subpanel">
             <div class="pnl" id="pnl_anomalies">
               <h2><span class="pnl-title-left">رصد الشذوذ الأمني والاحتيال المالي</span></h2>
-              <div class="tbl-wrap"><table><thead><tr><th>الوقت</th><th>القاعدة</th><th>الخطورة</th><th>الملخص</th><th>الحالة</th></tr></thead><tbody id="tb_anomalies"></tbody></table></div>
+              <div class="tbl-wrap"><table><thead><tr><th>الوقت</th><th>القاعدة</th><th>الخطورة</th><th>الملخص</th><th>الحالة</th><th>إجراء</th></tr></thead><tbody id="tb_anomalies"></tbody></table></div>
             </div>
             <div class="pnl" id="pnl_audit">
               <h2><span class="pnl-title-left">سجل التدقيق الرقابي (Audit Trail)</span></h2>
@@ -1248,6 +1277,7 @@ UI_HTML = """<!DOCTYPE html>
     async function req(url, opts={}) {
       const { headers = {}, ...rest } = opts;
       const r = await fetch(url, { ...rest, headers: {'Content-Type':'application/json', 'X-Requested-With':'arkanos', ...headers} });
+      if (r.headers.get('X-Arkanos-Read-Only') === 'true') show('readonly_freeze_banner', true);
       if (r.status === 401 && !url.includes('/auth/login')) {
         $('app').classList.add('hidden'); $('login_stage').classList.remove('hidden'); throw new Error('انتهت الجلسة');
       }
@@ -1257,6 +1287,13 @@ UI_HTML = """<!DOCTYPE html>
         throw new Error(msg || 'خطأ');
       }
       return d;
+    }
+
+    async function syncReadOnlyState() {
+      try {
+        const h = await fetch('/api/health').then(r => r.json());
+        show('readonly_freeze_banner', Boolean(h && h.read_only_freeze));
+      } catch (_) {}
     }
 
     async function login() {
@@ -1299,6 +1336,8 @@ UI_HTML = """<!DOCTYPE html>
       $('top_user_name').innerText = d.user.username;
 
       // Role-derived navigation visibility (backend enforces actual authorization)
+      syncReadOnlyState();
+      show('pnl_acct_transfer', ceo);
       show('ng_commercial', ceo || broker || acc);
       show('nav_deals', ceo || broker || acc);
       show('nav_suppliers', ceo || broker);
@@ -1503,6 +1542,9 @@ UI_HTML = """<!DOCTYPE html>
         $('p_sup').innerHTML = '<option value="">—</option>' + d.suppliers.map(x => `<option value="${Number(x.id)}">${esc(x.name)}</option>`).join('');
         $('f_acct').innerHTML = '<option value="">كل الحسابات</option>' + f.accounts.map(a => `<option value="${Number(a.id)}">${esc(a.name)} (${esc(a.currency)})</option>`).join('');
         $('br_acct').innerHTML = f.accounts.map(a => `<option value="${Number(a.id)}">${esc(a.name)} (${esc(a.currency)})</option>`).join('');
+        const activeAcctOpts = f.accounts.filter(a => a.is_active).map(a => `<option value="${Number(a.id)}">${esc(a.name)} (${esc(a.currency)} · متاح: ${esc(Number(a.available_balance).toLocaleString())})</option>`).join('');
+        if ($('tr_from')) $('tr_from').innerHTML = activeAcctOpts;
+        if ($('tr_to')) $('tr_to').innerHTML = activeAcctOpts;
         $('p_deal').value = prevD; $('p_trip').value = prevT; $('p_sup').value = prevS; $('f_acct').value = prevFA;
         syncPayCategory(); fillAccounts();
 
@@ -1525,18 +1567,40 @@ UI_HTML = """<!DOCTYPE html>
     /* ==================== GENERAL LEDGER MODULE ==================== */
     async function loadGL() {
       try {
-        const [tb, coa, curReg, periods, recon, br] = await Promise.all([
+        const [tb, coa, curReg, periods, recon, br, stmts] = await Promise.all([
           req('/api/gl/trial-balance'),
           req('/api/gl/accounts'),
           req('/api/gl/currencies'),
           req('/api/gl/periods'),
           req('/api/gl/reconciliation-report'),
           req('/api/gl/reconciliations'),
+          req('/api/gl/financial-statements'),
         ]);
         $('gl_summary_kpis').innerHTML = `
           <div class="kpi"><div class="kpi-top"><div class="l">توازن ميزان المراجعة</div></div><div class="v">${tb.all_balanced ? '<span class="ok">✓ متوازن 100%</span>' : '<span class="no">! غير متوازن</span>'}</div></div>
           <div class="kpi"><div class="kpi-top"><div class="l">الإجمالي الوظيفي (USD)</div></div><div class="v"><span class="cur-chip">${esc(Number(tb.functional_total_debit_usd).toLocaleString())} USD</span></div></div>
           <div class="kpi"><div class="kpi-top"><div class="l">مطابقة الدفعات مع الأستاذ العام</div></div><div class="v">${recon.ok ? '<span class="ok">✓ ' + esc(recon.payments_checked) + ' قيد مطابق</span>' : '<span class="no">! ' + esc(recon.total_discrepancies) + ' فروقات</span>'}</div></div>`;
+
+        if (stmts && $('gl_stmt_kpis')) {
+          const inc = stmts.income_statement || {};
+          const bs = stmts.balance_sheet || {};
+          $('gl_stmt_kpis').innerHTML = `
+            <div class="kpi"><div class="kpi-top"><div class="l">إجمالي الإيرادات (USD)</div></div><div class="v"><span class="cur-chip">${esc(Number(inc.total_revenue_usd || 0).toLocaleString())} USD</span></div></div>
+            <div class="kpi"><div class="kpi-top"><div class="l">إجمالي المصروفات (USD)</div></div><div class="v"><span class="cur-chip">${esc(Number(inc.total_expense_usd || 0).toLocaleString())} USD</span></div></div>
+            <div class="kpi"><div class="kpi-top"><div class="l">صافي الدخل (Net Income)</div></div><div class="v"><strong class="cur-chip">${esc(Number(inc.net_income_usd || 0).toLocaleString())} USD</strong></div></div>
+            <div class="kpi"><div class="kpi-top"><div class="l">معادلة الميزانية (الأصول = الخصوم + الملكية)</div></div><div class="v">${bs.accounting_equation_balanced ? '<span class="ok">✓ متطابقة 100%</span>' : '<span class="no">! غير متطابقة</span>'}</div></div>`;
+          const isRows = [
+            ...(inc.revenues || []).map(x => `<tr><td><span class="ok">إيراد</span> ${esc(x.account_code)}</td><td>${esc(x.name)}</td><td><span class="cur-chip">${esc(x.balance_str)}</span></td></tr>`),
+            ...(inc.expenses || []).map(x => `<tr><td><span class="warn">مصروف</span> ${esc(x.account_code)}</td><td>${esc(x.name)}</td><td><span class="cur-chip">− ${esc(x.balance_str)}</span></td></tr>`),
+          ];
+          $('tb_gl_is').innerHTML = isRows.join('') || '<tr><td colspan="3" style="color:var(--text-sec);text-align:center;">لا توجد إيرادات أو مصروفات مرحّلة بعد</td></tr>';
+          const bsRows = [
+            ...(bs.assets || []).map(x => `<tr><td><span class="info-badge">أصول</span></td><td>${esc(x.account_code)} — ${esc(x.name)}</td><td><span class="cur-chip">${esc(x.balance_str)}</span></td></tr>`),
+            ...(bs.liabilities || []).map(x => `<tr><td><span class="warn">خصوم</span></td><td>${esc(x.account_code)} — ${esc(x.name)}</td><td><span class="cur-chip">${esc(x.balance_str)}</span></td></tr>`),
+            ...(bs.equity || []).map(x => `<tr><td><span class="gold-badge">ملكية</span></td><td>${esc(x.account_code)} — ${esc(x.name)}</td><td><span class="cur-chip">${esc(x.balance_str)}</span></td></tr>`),
+          ];
+          $('tb_gl_bs').innerHTML = bsRows.join('') || '<tr><td colspan="3" style="color:var(--text-sec);text-align:center;">لا توجد أرصدة ميزانية مرحّلة بعد</td></tr>';
+        }
 
         const tbRows = [];
         (tb.trial_balances || []).forEach(b => {
@@ -1603,7 +1667,7 @@ UI_HTML = """<!DOCTYPE html>
     async function loadUsers() {
       try {
         const r = await req('/api/users');
-        $('tb_users').innerHTML = r.users.map(u => `<tr><td>#${esc(u.id)}</td><td><strong>${esc(u.username)}</strong></td><td><span class="info-badge">${esc(u.role)}</span></td><td>${u.is_active ? '<span class="ok">✓ نشط</span>' : '<span class="no">موقوف</span>'}</td><td><button class="btn btn-sec btn-sm" onclick="toggleUser(${Number(u.id)})">تبديل الحالة</button></td></tr>`).join('');
+        $('tb_users').innerHTML = r.users.map(u => `<tr><td>#${esc(u.id)}</td><td><strong>${esc(u.username)}</strong></td><td><select style="min-height:30px;padding:2px 6px;width:auto;" onchange="changeUserRole(${Number(u.id)}, this.value)">${['holding_ceo','accountant','broker','dispatcher'].map(rl => `<option value="${rl}" ${u.role===rl?'selected':''}>${rl}</option>`).join('')}</select></td><td>${u.is_active ? '<span class="ok">✓ نشط</span>' : '<span class="no">موقوف</span>'}</td><td><button class="btn btn-sec btn-sm" onclick="toggleUser(${Number(u.id)})">تبديل الحالة</button></td></tr>`).join('');
       } catch (_) {}
     }
     async function createUser() {
@@ -1613,6 +1677,19 @@ UI_HTML = """<!DOCTYPE html>
       } catch (e) { toast(e.message); }
     }
     async function toggleUser(uid) { try { await req(`/api/users/${uid}/toggle`, { method: 'POST' }); toast('تم تحديث حالة المستخدم وإلغاء جلساته النشطة'); loadUsers(); } catch (e) { toast(e.message); } }
+    async function changeUserRole(uid, role) { try { const r = await req(`/api/users/${uid}/role`, { method: 'POST', body: JSON.stringify({ role }) }); toast(r.message); loadUsers(); } catch (e) { toast(e.message); loadUsers(); } }
+    async function resolveAnomaly(aid, status) { const note = prompt('ملاحظة الإجراء الرقابي:', status) ?? ''; try { const r = await req(`/api/security/anomalies/${aid}/status`, { method: 'POST', body: JSON.stringify({ status, note }) }); toast(r.message); loadEnterpriseIntel(true); } catch (e) { toast(e.message); } }
+    async function executeAccountTransfer() {
+      const fromId = parseInt($('tr_from').value), toId = parseInt($('tr_to').value), amt = $('tr_amt').value;
+      if (isNaN(fromId) || isNaN(toId) || fromId === toId) { toast('اختر حسابين مختلفين للتحويل'); return; }
+      if (!confirm('تأكيد تنفيذ التحويل الداخلي وترحيل القيد في الأستاذ العام؟')) return;
+      return withBusy('acct_transfer', async () => {
+        try {
+          const r = await req('/api/accounts/transfer', { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ from_account_id: fromId, to_account_id: toId, amount: amt, memo: $('tr_memo').value }) });
+          toast(`تم التحويل ${r.transfer_ref} بنجاح`); $('tr_amt').value = ''; $('tr_memo').value = ''; refresh();
+        } catch (e) { toast(e.message); }
+      });
+    }
     async function mfaSetup() { try { const r = await req('/api/auth/mfa/setup', { method: 'POST' }); $('mfa_setup_out').innerHTML = `<strong>المفتاح السري:</strong> <code>${esc(r.secret)}</code><br><small>${esc(r.provisioning_uri)}</small>`; toast(r.message); } catch (e) { toast(e.message); } }
     async function mfaEnable() { try { const r = await req('/api/auth/mfa/enable', { method: 'POST', body: JSON.stringify({ totp_code: $('mfa_verify_in').value }) }); toast(r.message); } catch (e) { toast(e.message); } }
     async function mfaDisable() { try { const r = await req('/api/auth/mfa/disable', { method: 'POST', body: JSON.stringify({ totp_code: $('mfa_verify_in').value }) }); toast(r.message); } catch (e) { toast(e.message); } }
@@ -1683,7 +1760,7 @@ UI_HTML = """<!DOCTYPE html>
       if (isCeo) {
         try {
           const a = await req('/api/security/anomalies');
-          $('tb_anomalies').innerHTML = a.anomalies.map(x => `<tr><td>${esc(x.detected_at)}</td><td><strong>${esc(x.rule_code)}</strong></td><td><span class="${x.severity === 'HIGH' || x.severity === 'CRITICAL' ? 'no' : 'warn'}">${esc(x.severity)}</span></td><td>${esc(x.summary)}</td><td>${esc(x.status)}</td></tr>`).join('') || '<tr><td colspan="5"><span class="ok">✓ لا توجد أنماط شاذة مفتوحة</span></td></tr>';
+          $('tb_anomalies').innerHTML = a.anomalies.map(x => `<tr><td>${esc(x.detected_at)}</td><td><strong>${esc(x.rule_code)}</strong></td><td><span class="${x.severity === 'HIGH' || x.severity === 'CRITICAL' ? 'no' : 'warn'}">${esc(x.severity)}</span></td><td>${esc(x.summary)}</td><td>${esc(x.status)}</td><td>${x.status === 'OPEN' ? `<button class="btn btn-sec btn-sm" onclick="resolveAnomaly(${Number(x.id)}, 'RESOLVED')">إغلاق</button> <button class="btn btn-neutral btn-sm" onclick="resolveAnomaly(${Number(x.id)}, 'FALSE_POSITIVE')">كاذب</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="6"><span class="ok">✓ لا توجد أنماط شاذة مفتوحة</span></td></tr>';
         } catch (_) {}
       }
     }

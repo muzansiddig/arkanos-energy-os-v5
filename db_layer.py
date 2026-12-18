@@ -115,6 +115,29 @@ def is_integrity_error(exc: Exception) -> bool:
     )
 
 
+def is_db_unavailable_error(exc: Exception) -> bool:
+    """Detect PostgreSQL/SQLite connectivity, pool exhaustion, or server-down operational errors."""
+    cls_name = exc.__class__.__name__
+    if cls_name in (
+        "OperationalError",
+        "InterfaceError",
+        "PoolTimeout",
+        "ConnectionTimeout",
+        "AdminShutdown",
+        "CrashShutdown",
+        "CannotConnectNow",
+    ):
+        # Ignore SQLite syntax/schema errors (e.g. "no such table") so real bugs surface as 500
+        if isinstance(exc, sqlite3.OperationalError):
+            msg = str(exc).lower()
+            return any(k in msg for k in ("locked", "busy", "unable to open", "disk i/o", "readonly"))
+        return True
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if sqlstate and (str(sqlstate).startswith("08") or str(sqlstate) in ("57P01", "57P02", "57P03", "53300")):
+        return True
+    return False
+
+
 def normalize_postgres_url(url: str) -> str:
     """
     Normalize a PostgreSQL URL for production & Neon serverless safety:
@@ -411,6 +434,22 @@ def _get_pg_pool(url: str):
         return _PG_POOL
     except ImportError:
         return None
+
+
+def close_postgres_pools() -> None:
+    """Safely close and reset any active PostgreSQL connection pool."""
+    global _PG_POOL, _PG_POOL_URL
+    if _PG_POOL is not None:
+        kind, pool = _PG_POOL
+        try:
+            if kind == "psycopg_pool":
+                pool.close()
+            elif kind == "psycopg2_pool":
+                pool.closeall()
+        except Exception:
+            pass
+    _PG_POOL = None
+    _PG_POOL_URL = ""
 
 
 def _apply_pg_session_timeouts(raw_conn) -> None:
