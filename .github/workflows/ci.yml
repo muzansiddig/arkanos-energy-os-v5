@@ -56,16 +56,18 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y postgresql-client
           python -m pip install -r requirements.txt "psycopg[binary]==3.2.3"
-      - name: Apply PostgreSQL 16 schema migrations (001 + 002 + 003) and run P0 & Master Acceptance suites
+      - name: Apply PostgreSQL 16 schema migrations (001 + 002 + 003 + 004) and run P0 & Master Acceptance suites
         env:
           PGPASSWORD: ci_strong_password_123
           ARKANOS_TEST_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
           ARKANOS_ACCEPT_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
           ARKANOS_FE_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
+          ARKANOS_MASTER_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
         run: |
           psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/001_v5_enterprise_postgres.sql
           psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/002_v5_p0_financial_integrity_postgres.sql
           psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/003_v5_financial_engine_hardening_postgres.sql
+          psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/004_v5_master_hardening_postgres.sql
           python -m pytest -v test_financial_integrity_p0.py tests/acceptance/
       - name: Execute encrypted pg_dump / drop / pg_restore DR drill
         env:

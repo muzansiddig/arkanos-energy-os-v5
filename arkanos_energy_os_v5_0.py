@@ -44,23 +44,30 @@ from pydantic import BaseModel, Field
 from accounting_gl import (
     CURRENCY_REGISTRY,
     FUNCTIONAL_CURRENCY,
+    Money,
     complete_idempotency_key,
     compute_account_balances,
+    compute_financial_statements,
     compute_trial_balance,
     convert_currency,
     create_account_reservation,
+    create_gl_account,
     enforce_account_debit_policy,
     enqueue_financial_outbox,
     ensure_gl_schema,
     execute_obligation_settlement,
     fail_idempotency_key,
     post_journal_entry,
+    post_opening_balances,
     post_payment_to_gl,
+    process_outbox_batch,
     reconcile_payments_to_gl,
     reconstruct_account_balances_from_gl,
+    replay_dead_letter_outbox,
     reserve_idempotency_key,
     resolve_account_reservation,
     run_bank_reconciliation,
+    run_fx_period_revaluation,
     run_persisted_reconciliation,
     sync_account_projection,
     transfer_between_accounts,
@@ -3760,6 +3767,139 @@ def reconstruct_balances(req: ReconstructBalancesIn, user: dict = Depends(requir
         log_audit(conn, user["username"], "RECONSTRUCT_BALANCES", "gl_projection", "all",
                   {"repair_projections": req.repair_projections, "drift_detected": res["drift_detected_count"],
                    "repaired": res["projections_repaired"]})
+    return res
+
+
+# --- Master Directive P0/P1: Hierarchical COA, Opening Balances, Official Financial Statements, FX Revaluation & Outbox Worker ---
+class GlAccountCreateIn(BaseModel):
+    code: str = Field(..., min_length=2, max_length=16)
+    name: str = Field(..., min_length=2, max_length=120)
+    classification: Literal["ASSET", "LIABILITY", "EQUITY", "REVENUE", "EXPENSE"]
+    normal_side: Literal["DEBIT", "CREDIT"]
+    is_postable: bool = True
+    parent_code: Optional[str] = Field(default=None, max_length=16)
+    allowed_currency: Optional[str] = Field(default=None, max_length=3)
+
+
+class OpeningBalanceLineIn(BaseModel):
+    account_code: str = Field(..., min_length=2, max_length=16)
+    payment_account_id: Optional[int] = None
+    debit: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
+    credit: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
+    memo: str = Field(default="", max_length=200)
+
+
+class OpeningBalanceIn(BaseModel):
+    fiscal_year: str = Field(..., min_length=4, max_length=4)
+    entry_date: date
+    currency: Currency = "USD"
+    document_ref: str = Field(..., min_length=3, max_length=120)
+    lines: list[OpeningBalanceLineIn] = Field(..., min_length=2)
+
+
+class FxRevalIn(BaseModel):
+    period: str = Field(..., min_length=7, max_length=7)
+    entry_date: date
+    closing_rates: Optional[dict[str, Decimal]] = None
+
+
+@app.post("/api/gl/accounts")
+def create_coa_account(req: GlAccountCreateIn, user: dict = Depends(require_role("holding_ceo"))):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        res = create_gl_account(
+            conn, code=req.code, name=req.name, classification=req.classification,
+            normal_side=req.normal_side, is_postable=req.is_postable,
+            parent_code=req.parent_code, allowed_currency=req.allowed_currency,
+        )
+        log_audit(conn, user["username"], "CREATE_GL_ACCOUNT", "gl_account", res["code"], res)
+    return res
+
+
+@app.post("/api/gl/opening-balances")
+def create_opening_balances(req: OpeningBalanceIn, user: dict = Depends(require_role("holding_ceo"))):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rates_dec = load_rates_dec(conn)
+        res = post_opening_balances(
+            conn, fiscal_year=req.fiscal_year, entry_date=req.entry_date.isoformat(),
+            currency=req.currency, lines=[ln.model_dump() for ln in req.lines],
+            document_ref=req.document_ref, actor=user["username"], rates_dec=rates_dec,
+        )
+        log_audit(conn, user["username"], "POST_OPENING_BALANCES", "gl_journal", res["entry_id"],
+                  {"fiscal_year": req.fiscal_year, "currency": req.currency, "document_ref": req.document_ref,
+                   "entry_no": res["entry_no"], "total_debit": res["total_debit"]})
+    return res
+
+
+@app.get("/api/gl/financial-statements")
+def get_financial_statements(
+    period: Optional[str] = None,
+    as_of_date: Optional[str] = None,
+    user: dict = Depends(require_role("holding_ceo", "accountant")),
+):
+    with db() as conn:
+        return compute_financial_statements(conn, period=period, as_of_date=as_of_date)
+
+
+@app.post("/api/gl/fx-revaluation")
+def execute_fx_revaluation(req: FxRevalIn, user: dict = Depends(require_role("holding_ceo"))):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rates_dec = load_rates_dec(conn)
+        if req.closing_rates:
+            for k, v in req.closing_rates.items():
+                rates_dec[k.strip().upper()] = D(v)
+        res = run_fx_period_revaluation(
+            conn, period=req.period, entry_date=req.entry_date.isoformat(),
+            closing_rates=rates_dec, actor=user["username"],
+        )
+        log_audit(conn, user["username"], "FX_PERIOD_REVALUATION", "gl_period", req.period,
+                  {"journal_posted": res["journal_posted"], "entry_no": res.get("entry_no"),
+                   "net_fx_impact_usd": res["net_fx_impact_usd"]})
+    return res
+
+
+@app.get("/api/gl/outbox")
+def list_financial_outbox(
+    status: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: dict = Depends(require_role("holding_ceo")),
+):
+    sql = "SELECT * FROM financial_outbox WHERE 1=1"
+    args: list = []
+    if status:
+        sql += " AND status = ?"
+        args.append(status.strip().upper())
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
+    with db() as conn:
+        rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+    return {"events": rows}
+
+
+@app.post("/api/gl/outbox/process")
+def run_outbox_worker_once(
+    batch_size: int = Query(default=25, ge=1, le=100),
+    user: dict = Depends(require_role("holding_ceo")),
+):
+    def _dispatch_to_bus(evt: dict):
+        EVENT_BUS.publish(evt["event_type"], evt["payload"], {"holding_ceo", "accountant"})
+
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        res = process_outbox_batch(conn, worker_id=f"api-worker:{user['username']}", handler=_dispatch_to_bus, batch_size=batch_size)
+        log_audit(conn, user["username"], "PROCESS_OUTBOX", "financial_outbox", "batch",
+                  {"claimed": res["claimed"], "dispatched": res["dispatched"], "dead_lettered": res["dead_lettered"]})
+    return res
+
+
+@app.post("/api/gl/outbox/{event_id}/replay")
+def replay_outbox_event(event_id: str, user: dict = Depends(require_role("holding_ceo"))):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        res = replay_dead_letter_outbox(conn, event_id=event_id, actor=user["username"])
+        log_audit(conn, user["username"], "REPLAY_OUTBOX", "financial_outbox", event_id, res)
     return res
 
 

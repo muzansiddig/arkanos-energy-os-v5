@@ -31,7 +31,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from fastapi import HTTPException
 
@@ -280,10 +280,17 @@ def ensure_gl_schema(conn):
             normal_side TEXT NOT NULL CHECK(normal_side IN ('DEBIT', 'CREDIT')),
             is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
             is_postable INTEGER NOT NULL DEFAULT 1 CHECK(is_postable IN (0, 1)),
+            parent_code TEXT,
+            allowed_currency TEXT,
             created_at_utc TEXT NOT NULL
         )""")
-        if not _sqlite_has_col(conn, "gl_accounts", "is_postable"):
-            c.execute("ALTER TABLE gl_accounts ADD COLUMN is_postable INTEGER NOT NULL DEFAULT 1")
+        for col, ddl in (
+            ("is_postable", "INTEGER NOT NULL DEFAULT 1"),
+            ("parent_code", "TEXT"),
+            ("allowed_currency", "TEXT"),
+        ):
+            if not _sqlite_has_col(conn, "gl_accounts", col):
+                c.execute(f"ALTER TABLE gl_accounts ADD COLUMN {col} {ddl}")
 
         c.execute("""CREATE TABLE IF NOT EXISTS gl_fiscal_periods (
             period TEXT PRIMARY KEY,
@@ -422,11 +429,23 @@ def ensure_gl_schema(conn):
             aggregate_id TEXT NOT NULL,
             payload_json TEXT NOT NULL,
             correlation_id TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'DISPATCHED', 'FAILED')),
+            status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'DISPATCHED', 'FAILED', 'DEAD_LETTER')),
             attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at_utc TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            locked_by TEXT NOT NULL DEFAULT '',
+            locked_until_utc TEXT,
             created_at_utc TEXT NOT NULL,
             dispatched_at_utc TEXT
         )""")
+        for col, ddl in (
+            ("next_attempt_at_utc", "TEXT NOT NULL DEFAULT ''"),
+            ("last_error", "TEXT NOT NULL DEFAULT ''"),
+            ("locked_by", "TEXT NOT NULL DEFAULT ''"),
+            ("locked_until_utc", "TEXT"),
+        ):
+            if not _sqlite_has_col(conn, "financial_outbox", col):
+                c.execute(f"ALTER TABLE financial_outbox ADD COLUMN {col} {ddl}")
         c.execute("CREATE INDEX IF NOT EXISTS ix_fin_outbox_status ON financial_outbox(status, id)")
 
         # Bank reconciliations
@@ -890,11 +909,17 @@ def post_journal_entry(
             raise HTTPException(status_code=400, detail="كل سطر في القيد يجب أن يكون مديناً أو دائناً بقيمة موجبة فقط")
 
         acct = conn.execute(
-            "SELECT code, is_active, is_postable FROM gl_accounts WHERE code = ?",
+            "SELECT code, is_active, is_postable, allowed_currency FROM gl_accounts WHERE code = ?",
             (code,),
         ).fetchone()
         if not acct or int(acct["is_active"]) != 1 or int(acct["is_postable"]) != 1:
             raise HTTPException(status_code=400, detail=f"حساب الأستاذ العام غير موجود أو موقوف أو غير قابل للترحيل: {code}")
+        allowed_cur = acct["allowed_currency"] if "allowed_currency" in acct.keys() else None
+        if allowed_cur and str(allowed_cur).upper() != cur_code:
+            raise HTTPException(
+                status_code=400,
+                detail=f"حساب الأستاذ العام ({code}) مقيّد بالعملة {allowed_cur} ولا يقبل عملة القيد ({cur_code})",
+            )
 
         if "func_debit_minor" in ln or "func_credit_minor" in ln:
             f_dr = int(ln.get("func_debit_minor", 0))
@@ -2280,3 +2305,612 @@ def run_persisted_reconciliation(conn, *, actor: str, scope: str = "FULL_SYSTEM"
         "discrepancies": all_discs,
         "executed_at_utc": ts,
     }
+
+
+# =====================================================================
+# 13. UNIFIED IMMUTABLE MONEY VALUE OBJECT (Phase 1 — Section 5.1)
+# =====================================================================
+class Money:
+    """
+    Immutable, currency-safe fixed-point monetary value object backed strictly by
+    Python `Decimal` and integer minor units from `CURRENCY_REGISTRY`.
+    Prevents implicit cross-currency arithmetic and guarantees penny-exact allocation.
+    """
+
+    __slots__ = ("_amount", "_currency", "_minor")
+
+    def __init__(self, amount: Any, currency: str = "USD", *, reject_excess_precision: bool = True):
+        meta = get_currency_meta(currency)
+        dec_amt, minor = validate_monetary_amount(
+            amount, meta["code"], allow_zero=True, reject_excess_precision=reject_excess_precision
+        ) if Decimal(str(amount)) >= 0 else self._init_signed(amount, meta["code"], reject_excess_precision)
+        self._amount: Decimal = dec_amt
+        self._currency: str = meta["code"]
+        self._minor: int = minor
+
+    @staticmethod
+    def _init_signed(amount: Any, cur_code: str, reject_excess_precision: bool) -> tuple[Decimal, int]:
+        try:
+            raw = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid monetary amount: {amount!r}") from exc
+        if not raw.is_finite():
+            raise ValueError("Non-finite monetary amount is forbidden")
+        sign = -1 if raw < 0 else 1
+        abs_dec, abs_minor = validate_monetary_amount(abs(raw), cur_code, allow_zero=True, reject_excess_precision=reject_excess_precision)
+        return (abs_dec * sign, abs_minor * sign)
+
+    @classmethod
+    def from_minor(cls, minor: int, currency: str = "USD") -> "Money":
+        meta = get_currency_meta(currency)
+        scale = Decimal(10) ** meta["minor_units"]
+        dec_val = (Decimal(int(minor)) / scale).quantize(currency_quantum(meta["code"]), rounding=ROUND_HALF_UP)
+        obj = cls.__new__(cls)
+        obj._amount = dec_val
+        obj._currency = meta["code"]
+        obj._minor = int(minor)
+        return obj
+
+    @property
+    def amount(self) -> Decimal:
+        return self._amount
+
+    @property
+    def currency(self) -> str:
+        return self._currency
+
+    @property
+    def minor_units(self) -> int:
+        return self._minor
+
+    @property
+    def precision(self) -> int:
+        return get_currency_meta(self._currency)["minor_units"]
+
+    def _assert_same_currency(self, other: "Money"):
+        if not isinstance(other, Money):
+            raise TypeError(f"Expected Money, got {type(other).__name__}")
+        if self._currency != other._currency:
+            raise ValueError(f"Currency mismatch: cannot combine {self._currency} and {other._currency} without explicit FX conversion")
+
+    def __add__(self, other: "Money") -> "Money":
+        self._assert_same_currency(other)
+        return Money.from_minor(self._minor + other._minor, self._currency)
+
+    def __sub__(self, other: "Money") -> "Money":
+        self._assert_same_currency(other)
+        return Money.from_minor(self._minor - other._minor, self._currency)
+
+    def __neg__(self) -> "Money":
+        return Money.from_minor(-self._minor, self._currency)
+
+    def __mul__(self, factor: Union[Decimal, int, str]) -> "Money":
+        if isinstance(factor, float):
+            raise TypeError("Binary float multiplication on Money is forbidden; pass Decimal, int, or str")
+        d_fac = factor if isinstance(factor, Decimal) else Decimal(str(factor))
+        if not d_fac.is_finite():
+            raise ValueError("Non-finite multiplier forbidden")
+        raw = (self._amount * d_fac).quantize(currency_quantum(self._currency), rounding=ROUND_HALF_UP)
+        return Money(raw, self._currency, reject_excess_precision=True)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Money):
+            return False
+        return self._currency == other._currency and self._minor == other._minor
+
+    def __lt__(self, other: "Money") -> bool:
+        self._assert_same_currency(other)
+        return self._minor < other._minor
+
+    def __le__(self, other: "Money") -> bool:
+        self._assert_same_currency(other)
+        return self._minor <= other._minor
+
+    def __gt__(self, other: "Money") -> bool:
+        self._assert_same_currency(other)
+        return self._minor > other._minor
+
+    def __ge__(self, other: "Money") -> bool:
+        self._assert_same_currency(other)
+        return self._minor >= other._minor
+
+    def allocate(self, weights: list[Union[Decimal, int, str]]) -> list["Money"]:
+        """
+        Deterministic penny-exact allocation (largest-remainder method).
+        Guarantees `sum(allocated_parts) == self` with zero lost or created minor units!
+        """
+        if not weights:
+            raise ValueError("Allocation weights cannot be empty")
+        w_decs = [w if isinstance(w, Decimal) else Decimal(str(w)) for w in weights]
+        if any(w < 0 or not w.is_finite() for w in w_decs):
+            raise ValueError("Allocation weights must be finite non-negative values")
+        total_w = sum(w_decs)
+        if total_w <= 0:
+            raise ValueError("Sum of allocation weights must be > 0")
+        sign = -1 if self._minor < 0 else 1
+        abs_total = abs(self._minor)
+        exact_shares = [(Decimal(abs_total) * w) / total_w for w in w_decs]
+        floors = [int(s) for s in exact_shares]
+        remainder = abs_total - sum(floors)
+        # Distribute remaining minor units to largest fractional remainders (deterministic index tie-break)
+        ranked = sorted(range(len(weights)), key=lambda i: (-(exact_shares[i] - floors[i]), i))
+        for idx in ranked[:remainder]:
+            floors[idx] += 1
+        return [Money.from_minor(f * sign, self._currency) for f in floors]
+
+    def format_display(self) -> str:
+        meta = get_currency_meta(self._currency)
+        fmt = meta.get("display_format", "{amount} {code}")
+        return fmt.format(amount=f"{self._amount:,.{meta['minor_units']}f}", code=self._currency)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "amount_str": str(self._amount),
+            "minor_units": self._minor,
+            "currency": self._currency,
+            "precision": self.precision,
+            "formatted": self.format_display(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Money":
+        if "minor_units" in data:
+            return cls.from_minor(int(data["minor_units"]), str(data["currency"]))
+        return cls(data["amount_str"], str(data["currency"]))
+
+    def __repr__(self) -> str:
+        return f"Money('{self._amount}', '{self._currency}')"
+
+
+# =====================================================================
+# 14. HIERARCHICAL COA & FORMAL OPENING BALANCES (Phase 2 — §6.1, §6.4)
+# =====================================================================
+def create_gl_account(
+    conn,
+    *,
+    code: str,
+    name: str,
+    classification: str,
+    normal_side: str,
+    is_postable: bool = True,
+    parent_code: Optional[str] = None,
+    allowed_currency: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create a hierarchical postable or non-postable summary GL account with strict validation."""
+    c_code = code.strip()
+    cls_u = classification.strip().upper()
+    side_u = normal_side.strip().upper()
+    if cls_u not in ("ASSET", "LIABILITY", "EQUITY", "REVENUE", "EXPENSE"):
+        raise HTTPException(status_code=400, detail="تصنيف الحساب غير صالح")
+    if side_u not in ("DEBIT", "CREDIT"):
+        raise HTTPException(status_code=400, detail="الطبيعة المحاسبية يجب أن تكون DEBIT أو CREDIT")
+    if parent_code:
+        parent = conn.execute("SELECT code, classification FROM gl_accounts WHERE code = ?", (parent_code.strip(),)).fetchone()
+        if not parent:
+            raise HTTPException(status_code=400, detail=f"الحساب الأب غير موجود: {parent_code}")
+        if parent["classification"] != cls_u:
+            raise HTTPException(status_code=400, detail="تصنيف الحساب الفرعي يجب أن يطابق تصنيف الحساب الأب")
+    cur_restrict = get_currency_meta(allowed_currency)["code"] if allowed_currency else None
+    exists = conn.execute("SELECT 1 FROM gl_accounts WHERE code = ?", (c_code,)).fetchone()
+    if exists:
+        raise HTTPException(status_code=409, detail=f"رمز الحساب المحاسبي ({c_code}) موجود مسبقاً")
+    ts = _utc_iso()
+    conn.execute(
+        """INSERT INTO gl_accounts
+           (code, name, classification, normal_side, is_active, is_postable, parent_code, allowed_currency, created_at_utc)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)""",
+        (c_code, name.strip()[:120], cls_u, side_u, 1 if is_postable else 0,
+         parent_code.strip() if parent_code else None, cur_restrict, ts),
+    )
+    return {
+        "code": c_code, "name": name.strip()[:120], "classification": cls_u,
+        "normal_side": side_u, "is_postable": is_postable,
+        "parent_code": parent_code.strip() if parent_code else None,
+        "allowed_currency": cur_restrict,
+    }
+
+
+def post_opening_balances(
+    conn,
+    *,
+    fiscal_year: str,
+    entry_date: str,
+    currency: str,
+    lines: list[dict],
+    document_ref: str,
+    actor: str,
+    rates_dec: dict[str, Decimal],
+) -> dict[str, Any]:
+    """
+    Post formal, documented, balanced Opening Balances for a fiscal year and currency.
+    - Enforces `document_ref` (source documentation).
+    - Prevents duplicate opening balance entries per `(fiscal_year, currency)` via unique source event.
+    - Syncs derived projections for any referenced `payment_account_id`.
+    """
+    fy = fiscal_year.strip()
+    doc = document_ref.strip()
+    if len(fy) != 4 or not fy.isdigit():
+        raise HTTPException(status_code=400, detail="السنة المالية يجب أن تكون 4 أرقام (مثال: 2026)")
+    if len(doc) < 3:
+        raise HTTPException(status_code=400, detail="مرجع المستند المؤيد للأرصدة الافتتاحية مطلوب")
+    cur_code = get_currency_meta(currency)["code"]
+    per_usd = rates_dec.get(cur_code, Decimal("1.000000"))
+
+    norm_lines: list[dict] = []
+    touched_accounts: set[int] = set()
+    for ln in lines:
+        dr_dec, dr_m = validate_monetary_amount(ln.get("debit", 0), cur_code, allow_zero=True, reject_excess_precision=True)
+        cr_dec, cr_m = validate_monetary_amount(ln.get("credit", 0), cur_code, allow_zero=True, reject_excess_precision=True)
+        pay_aid = int(ln["payment_account_id"]) if ln.get("payment_account_id") is not None else None
+        if pay_aid is not None:
+            touched_accounts.add(pay_aid)
+        norm_lines.append({
+            "account_code": str(ln["account_code"]).strip(),
+            "payment_account_id": pay_aid,
+            "debit_minor": dr_m,
+            "credit_minor": cr_m,
+            "memo": str(ln.get("memo") or f"Opening Balance FY{fy} ({doc})")[:200],
+        })
+
+    je = post_journal_entry(
+        conn,
+        entry_date=entry_date,
+        currency=cur_code,
+        description=f"Opening Balances FY{fy} — Doc: {doc}",
+        source_type="OPENING_BALANCE",
+        source_id=f"{fy}:{cur_code}",
+        posting_purpose="OPENING_BALANCE",
+        lines=norm_lines,
+        actor=actor,
+        fx_rate_to_functional=per_usd,
+    )
+    for aid in sorted(touched_accounts):
+        sync_account_projection(conn, aid)
+    je["fiscal_year"] = fy
+    je["document_ref"] = doc
+    return je
+
+
+# =====================================================================
+# 15. OFFICIAL GL-DERIVED FINANCIAL STATEMENTS (Phase 2 — §6.7)
+# =====================================================================
+def compute_financial_statements(
+    conn,
+    *,
+    period: Optional[str] = None,
+    as_of_date: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Generate official Income Statement (P&L) and Balance Sheet strictly from posted
+    General Ledger lines in functional USD, proving the Fundamental Accounting Equation:
+        Assets == Liabilities + Equity + Net Income
+    Zero derived/cached tables are trusted; 100% reconciled with Trial Balance.
+    """
+    sql = """
+        SELECT a.code, a.name, a.classification, a.normal_side,
+               COALESCE(SUM(l.func_debit_minor), 0) AS fdr,
+               COALESCE(SUM(l.func_credit_minor), 0) AS fcr
+        FROM gl_accounts a
+        JOIN gl_journal_lines l ON l.account_code = a.code
+        JOIN gl_journal_entries e ON e.id = l.entry_id AND e.status = 'POSTED'
+        WHERE 1=1
+    """
+    args: list = []
+    if period:
+        sql += " AND e.period = ?"
+        args.append(period)
+    if as_of_date:
+        sql += " AND e.entry_date <= ?"
+        args.append(as_of_date[:10])
+    sql += " GROUP BY a.code, a.name, a.classification, a.normal_side ORDER BY a.code"
+    rows = conn.execute(sql, args).fetchall()
+
+    assets: list[dict] = []
+    liabilities: list[dict] = []
+    equity: list[dict] = []
+    revenues: list[dict] = []
+    expenses: list[dict] = []
+
+    tot_assets_m = 0
+    tot_liab_m = 0
+    tot_eq_m = 0
+    tot_rev_m = 0
+    tot_exp_m = 0
+    tot_fdr_m = 0
+    tot_fcr_m = 0
+
+    for r in rows:
+        fdr = int(r["fdr"] or 0)
+        fcr = int(r["fcr"] or 0)
+        tot_fdr_m += fdr
+        tot_fcr_m += fcr
+        cls = r["classification"]
+        bal_m = (fdr - fcr) if r["normal_side"] == "DEBIT" else (fcr - fdr)
+        item = {
+            "account_code": r["code"],
+            "name": r["name"],
+            "balance_usd": _from_minor(bal_m, FUNCTIONAL_CURRENCY),
+            "balance_str": str(from_currency_minor(bal_m, FUNCTIONAL_CURRENCY)),
+        }
+        if cls == "ASSET":
+            assets.append(item)
+            tot_assets_m += bal_m
+        elif cls == "LIABILITY":
+            liabilities.append(item)
+            tot_liab_m += bal_m
+        elif cls == "EQUITY":
+            equity.append(item)
+            tot_eq_m += bal_m
+        elif cls == "REVENUE":
+            revenues.append(item)
+            tot_rev_m += bal_m
+        elif cls == "EXPENSE":
+            expenses.append(item)
+            tot_exp_m += bal_m
+
+    net_income_m = tot_rev_m - tot_exp_m
+    liab_plus_eq_plus_ni_m = tot_liab_m + tot_eq_m + net_income_m
+    eq_balanced = (tot_assets_m == liab_plus_eq_plus_ni_m) and (tot_fdr_m == tot_fcr_m)
+
+    return {
+        "functional_currency": FUNCTIONAL_CURRENCY,
+        "period": period,
+        "as_of_date": as_of_date,
+        "income_statement": {
+            "revenues": revenues,
+            "expenses": expenses,
+            "total_revenue_usd": _from_minor(tot_rev_m, FUNCTIONAL_CURRENCY),
+            "total_expense_usd": _from_minor(tot_exp_m, FUNCTIONAL_CURRENCY),
+            "net_income_usd": _from_minor(net_income_m, FUNCTIONAL_CURRENCY),
+            "net_income_str": str(from_currency_minor(net_income_m, FUNCTIONAL_CURRENCY)),
+        },
+        "balance_sheet": {
+            "assets": assets,
+            "liabilities": liabilities,
+            "equity": equity,
+            "total_assets_usd": _from_minor(tot_assets_m, FUNCTIONAL_CURRENCY),
+            "total_liabilities_usd": _from_minor(tot_liab_m, FUNCTIONAL_CURRENCY),
+            "total_equity_usd": _from_minor(tot_eq_m, FUNCTIONAL_CURRENCY),
+            "current_period_net_income_usd": _from_minor(net_income_m, FUNCTIONAL_CURRENCY),
+            "total_liabilities_and_equity_usd": _from_minor(liab_plus_eq_plus_ni_m, FUNCTIONAL_CURRENCY),
+            "accounting_equation_balanced": eq_balanced,
+            "equation_variance_minor": tot_assets_m - liab_plus_eq_plus_ni_m,
+        },
+        "trial_balance_reconciled": tot_fdr_m == tot_fcr_m,
+    }
+
+
+# =====================================================================
+# 16. PERIOD-END UNREALIZED FX REVALUATION (Phase 4 — §8.1)
+# =====================================================================
+def run_fx_period_revaluation(
+    conn,
+    *,
+    period: str,
+    entry_date: str,
+    closing_rates: dict[str, Decimal],
+    actor: str,
+) -> dict[str, Any]:
+    """
+    Compute & post idempotent period-end unrealized FX gain/loss on all foreign-currency
+    monetary payment accounts (`currency != FUNCTIONAL_CURRENCY`) at closing FX rates.
+    - Prevents duplicate revaluation per `period` (`source_type='FX_REVALUATION'`, `source_id=period`).
+    - Never modifies historical transactions; posts a standalone balanced USD revaluation journal.
+    """
+    if len(period) != 7 or period[4] != "-":
+        raise HTTPException(status_code=400, detail="صيغة الفترة يجب أن تكون YYYY-MM")
+    assert_period_open(conn, period, lock_period=True)
+
+    # Reject duplicate revaluation for same period cleanly
+    dup = conn.execute(
+        "SELECT entry_no FROM gl_journal_entries WHERE source_type = 'FX_REVALUATION' AND source_id = ? AND posting_purpose = 'FX_REVALUATION'",
+        (period,),
+    ).fetchone()
+    if dup:
+        raise HTTPException(status_code=409, detail=f"تم تنفيذ إعادة تقييم الصرف للفترة {period} مسبقاً ({dup['entry_no']})")
+
+    fc_accounts = conn.execute(
+        "SELECT id, name, currency, type, gl_account_code FROM payment_accounts WHERE currency != ? ORDER BY id",
+        (FUNCTIONAL_CURRENCY,),
+    ).fetchall()
+
+    details: list[dict] = []
+    lines: list[dict] = []
+    total_gain_m = 0
+    total_loss_m = 0
+
+    for acct in fc_accounts:
+        aid = int(acct["id"])
+        cur = acct["currency"]
+        row = conn.execute(
+            """SELECT COALESCE(SUM(l.debit_minor - l.credit_minor), 0) AS tx_net,
+                      COALESCE(SUM(l.func_debit_minor - l.func_credit_minor), 0) AS func_net
+               FROM gl_journal_lines l
+               JOIN gl_journal_entries e ON e.id = l.entry_id AND e.status = 'POSTED'
+               WHERE l.payment_account_id = ? AND e.period <= ?""",
+            (aid, period),
+        ).fetchone()
+        tx_net_m = int(row["tx_net"] or 0)
+        carrying_usd_m = int(row["func_net"] or 0)
+        if tx_net_m == 0:
+            continue
+        rate = closing_rates.get(cur)
+        if rate is None or rate <= 0:
+            raise HTTPException(status_code=400, detail=f"سعر الإقفال غير متوفر للعملة {cur}")
+        tx_dec = from_currency_minor(tx_net_m, cur)
+        reval_usd_dec = (tx_dec / rate).quantize(currency_quantum(FUNCTIONAL_CURRENCY), rounding=ROUND_HALF_UP)
+        reval_usd_m = int(reval_usd_dec * currency_scale(FUNCTIONAL_CURRENCY))
+        diff_m = reval_usd_m - carrying_usd_m  # positive = unrealized FX gain; negative = unrealized FX loss
+        gl_code = str(_safe_acct_field(acct, "gl_account_code", "2100" if acct["type"] == "LC_FACILITY" else "1000"))
+
+        details.append({
+            "payment_account_id": aid,
+            "account_name": acct["name"],
+            "currency": cur,
+            "foreign_balance": _from_minor(tx_net_m, cur),
+            "closing_rate": str(rate),
+            "carrying_usd": _from_minor(carrying_usd_m, FUNCTIONAL_CURRENCY),
+            "revalued_usd": _from_minor(reval_usd_m, FUNCTIONAL_CURRENCY),
+            "unrealized_fx_diff_usd": _from_minor(diff_m, FUNCTIONAL_CURRENCY),
+        })
+        if diff_m > 0:
+            total_gain_m += diff_m
+            lines.append({"account_code": gl_code, "debit_minor": diff_m, "credit_minor": 0, "memo": f"FX Reval Gain {cur} Acct#{aid}"})
+            lines.append({"account_code": "5900", "debit_minor": 0, "credit_minor": diff_m, "memo": f"Unrealized FX Gain {period} ({cur})"})
+        elif diff_m < 0:
+            loss_m = abs(diff_m)
+            total_loss_m += loss_m
+            lines.append({"account_code": "5900", "debit_minor": loss_m, "credit_minor": 0, "memo": f"Unrealized FX Loss {period} ({cur})"})
+            lines.append({"account_code": gl_code, "debit_minor": 0, "credit_minor": loss_m, "memo": f"FX Reval Loss {cur} Acct#{aid}"})
+
+    if not lines:
+        return {
+            "period": period,
+            "journal_posted": False,
+            "entry_no": None,
+            "total_unrealized_gain_usd": 0.0,
+            "total_unrealized_loss_usd": 0.0,
+            "net_fx_impact_usd": 0.0,
+            "accounts": details,
+        }
+
+    je = post_journal_entry(
+        conn,
+        entry_date=entry_date,
+        currency=FUNCTIONAL_CURRENCY,
+        description=f"Period-End Unrealized FX Revaluation ({period})",
+        source_type="FX_REVALUATION",
+        source_id=period,
+        posting_purpose="FX_REVALUATION",
+        lines=lines,
+        actor=actor,
+    )
+    return {
+        "period": period,
+        "journal_posted": True,
+        "entry_id": je["entry_id"],
+        "entry_no": je["entry_no"],
+        "total_unrealized_gain_usd": _from_minor(total_gain_m, FUNCTIONAL_CURRENCY),
+        "total_unrealized_loss_usd": _from_minor(total_loss_m, FUNCTIONAL_CURRENCY),
+        "net_fx_impact_usd": _from_minor(total_gain_m - total_loss_m, FUNCTIONAL_CURRENCY),
+        "accounts": details,
+    }
+
+
+# =====================================================================
+# 17. TRANSACTIONAL OUTBOX WORKER, RETRY & DEAD-LETTER (Phase 13 — §17)
+# =====================================================================
+def process_outbox_batch(
+    conn,
+    *,
+    worker_id: str,
+    handler: Callable[[dict], None],
+    batch_size: int = 25,
+    max_attempts: int = 5,
+    base_backoff_sec: int = 5,
+) -> dict[str, Any]:
+    """
+    Claim and process due `PENDING` outbox events with idempotent delivery,
+    exponential backoff retry, and `DEAD_LETTER` routing upon attempt exhaustion.
+    External delivery failures never roll back already-committed financial entries.
+    """
+    now_dt = _utc_now()
+    now_iso = _utc_iso(now_dt)
+    lock_until = _utc_iso(now_dt + timedelta(seconds=60))
+
+    if is_pg_conn(conn):
+        rows = conn.execute(
+            """SELECT * FROM financial_outbox
+               WHERE status = 'PENDING' AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= NOW())
+               ORDER BY id
+               LIMIT ?
+               FOR UPDATE SKIP LOCKED""",
+            (batch_size,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT * FROM financial_outbox
+               WHERE status = 'PENDING' AND (next_attempt_at_utc = '' OR next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?)
+               ORDER BY id
+               LIMIT ?""",
+            (now_iso, batch_size),
+        ).fetchall()
+
+    dispatched = 0
+    retried = 0
+    dead_lettered = 0
+    processed_ids: list[str] = []
+
+    for r in rows:
+        eid = r["event_id"]
+        attempts = int(r["attempts"] or 0) + 1
+        conn.execute(
+            "UPDATE financial_outbox SET locked_by = ?, locked_until_utc = ? WHERE event_id = ?",
+            (worker_id, lock_until, eid),
+        )
+        payload = json.loads(r["payload_json"]) if isinstance(r["payload_json"], str) else r["payload_json"]
+        evt = {
+            "event_id": eid,
+            "event_type": r["event_type"],
+            "aggregate_type": r["aggregate_type"],
+            "aggregate_id": r["aggregate_id"],
+            "payload": payload,
+            "correlation_id": r["correlation_id"],
+            "attempt": attempts,
+        }
+        try:
+            handler(evt)
+            conn.execute(
+                """UPDATE financial_outbox
+                   SET status = 'DISPATCHED', attempts = ?, dispatched_at_utc = ?, last_error = '', locked_by = ''
+                   WHERE event_id = ?""",
+                (attempts, _utc_iso(), eid),
+            )
+            dispatched += 1
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"[:400]
+            if attempts >= max_attempts:
+                conn.execute(
+                    """UPDATE financial_outbox
+                       SET status = 'DEAD_LETTER', attempts = ?, last_error = ?, locked_by = ''
+                       WHERE event_id = ?""",
+                    (attempts, err_msg, eid),
+                )
+                dead_lettered += 1
+            else:
+                delay = base_backoff_sec * (2 ** (attempts - 1))
+                next_iso = _utc_iso(_utc_now() + timedelta(seconds=delay))
+                conn.execute(
+                    """UPDATE financial_outbox
+                       SET status = 'PENDING', attempts = ?, next_attempt_at_utc = ?, last_error = ?, locked_by = ''
+                       WHERE event_id = ?""",
+                    (attempts, next_iso, err_msg, eid),
+                )
+                retried += 1
+        processed_ids.append(eid)
+
+    return {
+        "worker_id": worker_id,
+        "claimed": len(rows),
+        "dispatched": dispatched,
+        "retried": retried,
+        "dead_lettered": dead_lettered,
+        "event_ids": processed_ids,
+    }
+
+
+def replay_dead_letter_outbox(conn, *, event_id: str, actor: str) -> dict[str, Any]:
+    """Re-queue a `DEAD_LETTER` or `FAILED` outbox event back to `PENDING` for controlled retry."""
+    row = lock_row_for_update(conn, "financial_outbox", "event_id = ?", (event_id.strip(),))
+    if not row:
+        raise HTTPException(status_code=404, detail="حدث صندوق الصادر غير موجود")
+    if row["status"] not in ("DEAD_LETTER", "FAILED"):
+        raise HTTPException(status_code=400, detail=f"لا يمكن إعادة تشغيل حدث بحالة {row['status']}")
+    now_iso = _utc_iso()
+    conn.execute(
+        """UPDATE financial_outbox
+           SET status = 'PENDING', attempts = 0, next_attempt_at_utc = ?, last_error = ?, locked_by = ''
+           WHERE event_id = ?""",
+        (now_iso, f"replayed_by:{actor}", event_id.strip()),
+    )
+    return {"event_id": event_id.strip(), "status": "PENDING", "replayed_by": actor}

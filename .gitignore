@@ -26,3 +26,5 @@ backups/
 # Build & delivery archives
 *.zip
 .vercel/
+
+.vercel
