@@ -2680,68 +2680,98 @@ DOC_CSS = (
     ".hdr{border-bottom:3px solid #C49230;padding-bottom:14px;margin-bottom:22px;background:#F8F4EA;padding:18px 20px;border-radius:12px;border:1px solid #E8D5AA}"
     ".hdr h2{margin:0 0 4px 0;color:#252525;font-size:20px}"
     "table{width:100%;border-collapse:collapse;margin-bottom:16px;border:1px solid #E8E5DF}"
-    "td,th{border:1px solid #E8E5DF;padding:11px 12px;text-align:right;font-size:13px}"
+    "td,th{border:1px solid #E8E5DF;padding:11px 12px;text-align:start;font-size:13px}"
     "th{background:#F8F4EA;color:#8F6618;font-weight:600}"
     ".badge-ok{color:#8F6618;background:#F8F4EA;border:1px solid #E8D5AA;padding:2px 8px;border-radius:6px;font-weight:600}"
     ".badge-warn{color:#9A6F1C;background:#FDF8EC;border:1px solid #E8D5AA;padding:2px 8px;border-radius:6px;font-weight:600}"
     ".badge-no{color:#B91C1C;background:#FEF2F2;border:1px solid #FECACA;padding:2px 8px;border-radius:6px;font-weight:600}"
 )
 
+_CAT_LABELS_EN = {
+    "DEAL_RECEIPT": "Deal Receipt", "FREIGHT_RECEIPT": "Freight Receipt", "SUPPLIER_PAYMENT": "Supplier Payment",
+    "FUEL": "Fuel", "DRIVER_ALLOWANCE": "Driver Allowance", "MAINTENANCE": "Maintenance",
+    "PAYROLL": "Payroll", "OTHER_OPEX": "Other Expense", "HOLDING_TRANSFER": "Holding Transfer",
+}
+_METHOD_LABELS_EN = {
+    "CASH": "Cash", "BANK_TRANSFER": "Bank Transfer", "MOBILE_WALLET": "Mobile Wallet",
+    "CHEQUE": "Cheque", "LC": "LC", "SBLC": "SBLC",
+}
+_STATUS_LABELS_EN = {
+    "CONFIRMED": "Confirmed", "PENDING": "Pending Approval", "REJECTED": "Rejected", "REVERSED": "Reversed",
+}
+
 
 @app.get("/api/docs/voucher/{pid}", response_class=HTMLResponse)
-def voucher_doc(pid: int, user: dict = Depends(require_role("holding_ceo", "accountant"))):
+def voucher_doc(
+    pid: int,
+    lang: Literal["ar", "en"] = "ar",
+    user: dict = Depends(require_role("holding_ceo", "accountant")),
+):
+    en = lang == "en"
     with db() as conn:
         p = _get_payment(conn, pid)
         acct = conn.execute("SELECT name, bank_name, account_ref FROM payment_accounts WHERE id = ?", (p["account_id"],)).fetchone()
         sup = conn.execute("SELECT name FROM suppliers WHERE id = ?", (p["supplier_id"],)).fetchone() if p["supplier_id"] else None
     if p["reversal_of"] is not None:
-        title = "سند عكس محاسبي"
+        title = "Accounting Reversal Voucher" if en else "سند عكس محاسبي"
     else:
-        title = "سند قبض" if p["direction"] == "IN" else "سند صرف"
+        title = ("Receipt Voucher" if p["direction"] == "IN" else "Payment Voucher") if en else ("سند قبض" if p["direction"] == "IN" else "سند صرف")
     links = []
     if p["deal_id"]:
-        links.append(f"صفقة #{p['deal_id']}")
+        links.append(f"Deal #{p['deal_id']}" if en else f"صفقة #{p['deal_id']}")
     if p["trip_id"]:
-        links.append(f"رحلة #{p['trip_id']}")
+        links.append(f"Trip #{p['trip_id']}" if en else f"رحلة #{p['trip_id']}")
     if sup:
-        links.append(f"مورد: {sup['name']}")
+        links.append(f"Supplier: {sup['name']}" if en else f"مورد: {sup['name']}")
     if p["reversal_of"]:
-        links.append(f"عكس الدفعة #{p['reversal_of']}")
+        links.append(f"Reversal of Payment #{p['reversal_of']}" if en else f"عكس الدفعة #{p['reversal_of']}")
     link = " | ".join(links) if links else "-"
-    st_label = STATUS_LABELS.get(p["status"], p["status"])
-    mark = "" if p["status"] == "CONFIRMED" else f"<h3 class='badge-no'>{esc(st_label)} — ليس سندًا نهائيًا</h3>"
+    st_label = (_STATUS_LABELS_EN if en else STATUS_LABELS).get(p["status"], p["status"])
+    cat_label = (_CAT_LABELS_EN if en else CAT_LABELS).get(p["category"], p["category"])
+    meth_label = (_METHOD_LABELS_EN if en else METHOD_LABELS).get(p["method"], p["method"])
+    mark = "" if p["status"] == "CONFIRMED" else (
+        f"<h3 class='badge-no'>{esc(st_label)} — NOT A FINAL VOUCHER</h3>" if en else f"<h3 class='badge-no'>{esc(st_label)} — ليس سندًا نهائيًا</h3>"
+    )
     acct_display = acct["name"] if acct else ""
     if acct and acct["account_ref"]:
         acct_display += f" ({mask_account_ref(acct['account_ref'])})"
     decision_row = ""
     if p["decided_by"] or p["decision_note"]:
         decision_row = (
-            f"<tr><th>قرار الإدارة</th><td>{esc(p['decided_by'] or '-')} ({esc(p['decided_at'] or '-')})</td>"
-            f"<th>ملاحظة القرار</th><td>{esc(p['decision_note'] or '-')}</td></tr>"
+            f"<tr><th>{'Management Decision' if en else 'قرار الإدارة'}</th><td>{esc(p['decided_by'] or '-')} ({esc(p['decided_at'] or '-')})</td>"
+            f"<th>{'Decision Note' if en else 'ملاحظة القرار'}</th><td>{esc(p['decision_note'] or '-')}</td></tr>"
         )
     amt_str = str(from_minor(p["amount_minor"]))
-    return f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>{title} {esc(p['voucher_no'])}</title>
+    html_dir = "ltr" if en else "rtl"
+    sig = (
+        "Accountant Signature: ____________________ &nbsp;&nbsp; Receiver/Payer: ____________________ &nbsp;&nbsp; CEO Approval: ____________________"
+        if en else
+        "توقيع المحاسب: ____________________ &nbsp;&nbsp; توقيع المستلم/المسلّم: ____________________ &nbsp;&nbsp; اعتماد المدير: ____________________"
+    )
+    return f"""<!DOCTYPE html><html lang="{lang}" dir="{html_dir}"><head><meta charset="UTF-8"><title>{title} {esc(p['voucher_no'])}</title>
 <style>{DOC_CSS}</style></head>
 <body><div class="hdr"><h2>{esc(APP_TITLE)} — {title} ({esc(p['voucher_no'])})</h2><div>{esc(APP_SUBTITLE)}</div></div>{mark}
 <table>
-<tr><th>التاريخ</th><td>{esc(p['created_at'])}</td><th>الحالة</th><td>{esc(st_label)}</td></tr>
-<tr><th>التصنيف</th><td>{esc(CAT_LABELS.get(p['category'], p['category']))}</td><th>الاتجاه</th><td>{esc(p['direction'])}</td></tr>
-<tr><th>المبلغ</th><td>{esc(amt_str)} {esc(p['currency'])}</td><th>طريقة الدفع</th><td>{esc(METHOD_LABELS.get(p['method'], p['method']))}</td></tr>
-<tr><th>الحساب</th><td>{esc(acct_display)}</td><th>المرجع / رقم العملية</th><td>{esc(p['reference'])}</td></tr>
-<tr><th>الطرف الآخر</th><td>{esc(p['counterparty'])}</td><th>مرتبط بـ</th><td>{esc(link)}</td></tr>
-<tr><th>ملاحظات</th><td colspan="3">{esc(p['note'])}</td></tr>
-<tr><th>أنشأه</th><td>{esc(p['created_by'])}</td><th>اعتمده</th><td>{esc(p['approved_by'] or '-')} ({esc(p['approved_at'] or '-')})</td></tr>
+<tr><th>{'Date' if en else 'التاريخ'}</th><td>{esc(p['created_at'])}</td><th>{'Status' if en else 'الحالة'}</th><td>{esc(st_label)}</td></tr>
+<tr><th>{'Category' if en else 'التصنيف'}</th><td>{esc(cat_label)}</td><th>{'Direction' if en else 'الاتجاه'}</th><td>{esc(p['direction'])}</td></tr>
+<tr><th>{'Amount' if en else 'المبلغ'}</th><td>{esc(amt_str)} {esc(p['currency'])}</td><th>{'Payment Method' if en else 'طريقة الدفع'}</th><td>{esc(meth_label)}</td></tr>
+<tr><th>{'Account' if en else 'الحساب'}</th><td>{esc(acct_display)}</td><th>{'Reference No.' if en else 'المرجع / رقم العملية'}</th><td>{esc(p['reference'])}</td></tr>
+<tr><th>{'Counterparty' if en else 'الطرف الآخر'}</th><td>{esc(p['counterparty'])}</td><th>{'Linked To' if en else 'مرتبط بـ'}</th><td>{esc(link)}</td></tr>
+<tr><th>{'Notes' if en else 'ملاحظات'}</th><td colspan="3">{esc(p['note'])}</td></tr>
+<tr><th>{'Created By' if en else 'أنشأه'}</th><td>{esc(p['created_by'])}</td><th>{'Approved By' if en else 'اعتمده'}</th><td>{esc(p['approved_by'] or '-')} ({esc(p['approved_at'] or '-')})</td></tr>
 {decision_row}
 </table>
-<p style="margin-top:30px;">توقيع المحاسب: ____________________ &nbsp;&nbsp; توقيع المستلم/المسلّم: ____________________ &nbsp;&nbsp; اعتماد المدير: ____________________</p>
+<p style="margin-top:30px;">{sig}</p>
 <script>window.print();</script></body></html>"""
 
 
 @app.get("/api/docs/statement", response_class=HTMLResponse)
 def statement_doc(
     client: str = Query(..., min_length=2, max_length=120),
+    lang: Literal["ar", "en"] = "ar",
     user: dict = Depends(require_role("holding_ceo", "accountant", "broker")),
 ):
+    en = lang == "en"
     with db() as conn:
         deals = conn.execute(
             "SELECT * FROM deals WHERE client_name = ? AND is_qualified = 1 AND docs_stage != 'CANCELLED' ORDER BY id",
@@ -2780,37 +2810,41 @@ def statement_doc(
             f"<td>{esc(d['product'])}</td><td>{esc(d['volume'])}</td><td>{esc(total)} {esc(cur)}</td>"
             f"<td>{esc(paid)}</td><td>{esc(bal)}</td></tr>"
         )
+    meth_map = _METHOD_LABELS_EN if en else METHOD_LABELS
+    st_map = _STATUS_LABELS_EN if en else STATUS_LABELS
+    deal_pfx = "Deal #" if en else "صفقة #"
     prow = "".join(
-        f"<tr><td>{esc(p['voucher_no'])}</td><td>{esc(p['created_at'])}</td><td>صفقة #{esc(p['deal_id'])}</td>"
-        f"<td>{esc(from_minor(p['amount_minor']))} {esc(p['currency'])}</td><td>{esc(METHOD_LABELS.get(p['method'], p['method']))}</td>"
-        f"<td><span class='badge-ok'>مؤكدة</span></td></tr>"
+        f"<tr><td>{esc(p['voucher_no'])}</td><td>{esc(p['created_at'])}</td><td>{deal_pfx}{esc(p['deal_id'])}</td>"
+        f"<td>{esc(from_minor(p['amount_minor']))} {esc(p['currency'])}</td><td>{esc(meth_map.get(p['method'], p['method']))}</td>"
+        f"<td><span class='badge-ok'>{'Confirmed' if en else 'مؤكدة'}</span></td></tr>"
         for p in confirmed_pays
-    ) or "<tr><td colspan='6'>لا توجد دفعات مؤكدة</td></tr>"
+    ) or f"<tr><td colspan='6'>{'No confirmed payments' if en else 'لا توجد دفعات مؤكدة'}</td></tr>"
 
     other_section = ""
     if other_pays:
         orows = "".join(
-            f"<tr><td>{esc(p['voucher_no'])}</td><td>{esc(p['created_at'])}</td><td>صفقة #{esc(p['deal_id'])}</td>"
+            f"<tr><td>{esc(p['voucher_no'])}</td><td>{esc(p['created_at'])}</td><td>{deal_pfx}{esc(p['deal_id'])}</td>"
             f"<td>{esc(from_minor(p['amount_minor']))} {esc(p['currency'])}</td>"
-            f"<td><span class='badge-no'>{esc(STATUS_LABELS.get(p['status'], p['status']))}</span></td></tr>"
+            f"<td><span class='badge-no'>{esc(st_map.get(p['status'], p['status']))}</span></td></tr>"
             for p in other_pays
         )
         other_section = (
-            "<h3>حركات غير مؤكدة / مرفوضة / معكوسة (لا تدخل في الرصيد المحصّل)</h3>"
-            f"<table><tr><th>السند</th><th>التاريخ</th><th>الصفقة</th><th>المبلغ</th><th>الحالة</th></tr>{orows}</table>"
+            f"<h3>{'Pending / Rejected / Reversed Entries (Excluded from Collected Balance)' if en else 'حركات غير مؤكدة / مرفوضة / معكوسة (لا تدخل في الرصيد المحصّل)'}</h3>"
+            f"<table><tr><th>{'Voucher' if en else 'السند'}</th><th>{'Date' if en else 'التاريخ'}</th><th>{'Deal' if en else 'الصفقة'}</th><th>{'Amount' if en else 'المبلغ'}</th><th>{'Status' if en else 'الحالة'}</th></tr>{orows}</table>"
         )
 
     fmt_map = lambda m: " | ".join(f"{esc(v)} {esc(c)}" for c, v in m.items()) or "0"  # noqa: E731
-    return f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>كشف حساب</title>
+    html_dir = "ltr" if en else "rtl"
+    return f"""<!DOCTYPE html><html lang="{lang}" dir="{html_dir}"><head><meta charset="UTF-8"><title>{'Customer Account Statement' if en else 'كشف حساب'}</title>
 <style>{DOC_CSS}</style></head>
-<body><div class="hdr"><h2>{esc(APP_TITLE)} — كشف حساب عميل</h2><div>{esc(client)} — {esc(now_m())}</div></div>
-<h3>الصفقات</h3>
-<table><tr><th>الصفقة</th><th>تاريخ الإنشاء</th><th>تاريخ الاستحقاق</th><th>المنتج</th><th>الكمية</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th></tr>{rows}</table>
-<h3>الدفعات المؤكدة</h3>
-<table><tr><th>السند</th><th>التاريخ</th><th>الصفقة</th><th>المبلغ</th><th>الطريقة</th><th>الحالة</th></tr>{prow}</table>
+<body><div class="hdr"><h2>{esc(APP_TITLE)} — {'Customer Account Statement' if en else 'كشف حساب عميل'}</h2><div>{esc(client)} — {esc(now_m())}</div></div>
+<h3>{'Deals' if en else 'الصفقات'}</h3>
+<table><tr><th>{'Deal' if en else 'الصفقة'}</th><th>{'Created' if en else 'تاريخ الإنشاء'}</th><th>{'Due Date' if en else 'تاريخ الاستحقاق'}</th><th>{'Product' if en else 'المنتج'}</th><th>{'Volume' if en else 'الكمية'}</th><th>{'Total' if en else 'الإجمالي'}</th><th>{'Paid' if en else 'المدفوع'}</th><th>{'Balance Due' if en else 'المتبقي'}</th></tr>{rows}</table>
+<h3>{'Confirmed Payments' if en else 'الدفعات المؤكدة'}</h3>
+<table><tr><th>{'Voucher' if en else 'السند'}</th><th>{'Date' if en else 'التاريخ'}</th><th>{'Deal' if en else 'الصفقة'}</th><th>{'Amount' if en else 'المبلغ'}</th><th>{'Method' if en else 'الطريقة'}</th><th>{'Status' if en else 'الحالة'}</th></tr>{prow}</table>
 {other_section}
-<p><strong>إجمالي قيمة الصفقات:</strong> {fmt_map(totals_val)} &nbsp;|&nbsp; <strong>إجمالي المحصّل المؤكد:</strong> {fmt_map(totals_paid)}</p>
-<h3>إجمالي المتبقي: {fmt_map(totals_bal)}</h3>
+<p><strong>{'Total Deals Value:' if en else 'إجمالي قيمة الصفقات:'}</strong> {fmt_map(totals_val)} &nbsp;|&nbsp; <strong>{'Total Confirmed Collected:' if en else 'إجمالي المحصّل المؤكد:'}</strong> {fmt_map(totals_paid)}</p>
+<h3>{'Total Balance Due:' if en else 'إجمالي المتبقي:'} {fmt_map(totals_bal)}</h3>
 <script>window.print();</script></body></html>"""
 
 
@@ -3191,38 +3225,50 @@ def export_csv(
 
 
 @app.get("/api/docs/waybill/{trip_id}", response_class=HTMLResponse)
-def waybill_doc(trip_id: int, user: dict = Depends(require_role("holding_ceo", "dispatcher"))):
+def waybill_doc(
+    trip_id: int,
+    lang: Literal["ar", "en"] = "ar",
+    user: dict = Depends(require_role("holding_ceo", "dispatcher")),
+):
+    en = lang == "en"
     with db() as conn:
         t = conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone()
     if not t:
         raise HTTPException(status_code=404, detail="الرحلة غير موجودة")
-    delivered = esc(t["delivered_liters"]) if t["delivered_liters"] is not None else "قيد التنفيذ"
-    return f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>بوليصة نقل #{esc(t['id'])}</title>
+    delivered = esc(t["delivered_liters"]) if t["delivered_liters"] is not None else ("In Transit" if en else "قيد التنفيذ")
+    html_dir = "ltr" if en else "rtl"
+    return f"""<!DOCTYPE html><html lang="{lang}" dir="{html_dir}"><head><meta charset="UTF-8"><title>{'Waybill #' if en else 'بوليصة نقل #'}{esc(t['id'])}</title>
 <style>{DOC_CSS}</style></head>
-<body><div class="hdr"><h2>{esc(APP_TITLE)} — بوليصة شحن وتسليم (#WB-{esc(t['id'])})</h2><div>{esc(APP_SUBTITLE)}</div></div>
-<table><tr><th>الشاحنة</th><td>{esc(t['truck_plate'])}</td><th>السائق</th><td>{esc(t['driver_name'])}</td></tr>
-<tr><th>المسار</th><td>{esc(t['route'])}</td><th>الحالة</th><td>{esc(t['trip_status'])}</td></tr>
-<tr><th>اللترات المحمّلة</th><td>{esc(t['loaded_liters'])}</td><th>اللترات المُسلّمة</th><td>{delivered}</td></tr>
-<tr><th>الفاقد (لتر / %)</th><td>{esc(t['loss_liters'])} لتر ({esc(t['loss_pct'])}%)</td><th>النولون</th><td>{esc(t['freight_revenue'])} {esc(t['currency'])}</td></tr></table>
-<p style="margin-top:30px;">توقيع التشغيل: _______________________ &nbsp;&nbsp;&nbsp; توقيع المستلم: _______________________</p>
+<body><div class="hdr"><h2>{esc(APP_TITLE)} — {'Transport & Delivery Waybill' if en else 'بوليصة شحن وتسليم'} (#WB-{esc(t['id'])})</h2><div>{esc(APP_SUBTITLE)}</div></div>
+<table><tr><th>{'Truck' if en else 'الشاحنة'}</th><td>{esc(t['truck_plate'])}</td><th>{'Driver' if en else 'السائق'}</th><td>{esc(t['driver_name'])}</td></tr>
+<tr><th>{'Route' if en else 'المسار'}</th><td>{esc(t['route'])}</td><th>{'Status' if en else 'الحالة'}</th><td>{esc(t['trip_status'])}</td></tr>
+<tr><th>{'Loaded Liters' if en else 'اللترات المحمّلة'}</th><td>{esc(t['loaded_liters'])}</td><th>{'Delivered Liters' if en else 'اللترات المُسلّمة'}</th><td>{delivered}</td></tr>
+<tr><th>{'Transit Loss (L / %)' if en else 'الفاقد (لتر / %)'}</th><td>{esc(t['loss_liters'])} {'L' if en else 'لتر'} ({esc(t['loss_pct'])}%)</td><th>{'Freight' if en else 'النولون'}</th><td>{esc(t['freight_revenue'])} {esc(t['currency'])}</td></tr></table>
+<p style="margin-top:30px;">{'Operations Signature: _______________________ &nbsp;&nbsp;&nbsp; Receiver Signature: _______________________' if en else 'توقيع التشغيل: _______________________ &nbsp;&nbsp;&nbsp; توقيع المستلم: _______________________'}</p>
 <script>window.print();</script></body></html>"""
 
 
 @app.get("/api/docs/fco/{deal_id}", response_class=HTMLResponse)
-def fco_doc(deal_id: int, user: dict = Depends(require_role("holding_ceo", "broker"))):
+def fco_doc(
+    deal_id: int,
+    lang: Literal["ar", "en"] = "ar",
+    user: dict = Depends(require_role("holding_ceo", "broker")),
+):
+    en = lang == "en"
     with db() as conn:
         d = conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
     if not d:
         raise HTTPException(status_code=404, detail="الصفقة غير موجودة")
     total_val = q2(D(d["volume"]) * D(d["unit_price"]))
-    return f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>عرض سعر رسمي FCO #{esc(d['id'])}</title>
+    html_dir = "ltr" if en else "rtl"
+    return f"""<!DOCTYPE html><html lang="{lang}" dir="{html_dir}"><head><meta charset="UTF-8"><title>{'Full Corporate Offer FCO #' if en else 'عرض سعر رسمي FCO #'}{esc(d['id'])}</title>
 <style>{DOC_CSS}</style></head>
-<body><div class="hdr"><h2>{esc(APP_TITLE)} — عرض سعر رسمي FCO (#FCO-{esc(d['id'])})</h2><div>{esc(APP_SUBTITLE)}</div></div>
-<table><tr><th>العميل</th><td>{esc(d['client_name'])}</td><th>المنتج</th><td>{esc(d['product'])}</td></tr>
-<tr><th>الكمية</th><td>{esc(d['volume'])}</td><th>سعر الوحدة</th><td>{esc(d['unit_price'])} {esc(d['currency'])}</td></tr>
-<tr><th>الإجمالي التقديري</th><td>{esc(total_val)} {esc(d['currency'])}</td><th>التسليم</th><td>{esc(d['delivery_location'])}</td></tr>
-<tr><th>آلية الدفع</th><td>{esc(d['payment_method'])}</td><th>حالة التأهيل</th><td>{esc(d['status'])}</td></tr></table>
-<p style="margin-top:25px;font-size:13px;color:#444;">يخضع التنفيذ الفعلي لتأكيد الوثائق المعتمدة (LOI / POP / اتفاقية الدفع) وفق إجراءات {esc(APP_TITLE)}.</p>
+<body><div class="hdr"><h2>{esc(APP_TITLE)} — {'Full Corporate Offer (FCO)' if en else 'عرض سعر رسمي FCO'} (#FCO-{esc(d['id'])})</h2><div>{esc(APP_SUBTITLE)}</div></div>
+<table><tr><th>{'Client' if en else 'العميل'}</th><td>{esc(d['client_name'])}</td><th>{'Product' if en else 'المنتج'}</th><td>{esc(d['product'])}</td></tr>
+<tr><th>{'Volume' if en else 'الكمية'}</th><td>{esc(d['volume'])}</td><th>{'Unit Price' if en else 'سعر الوحدة'}</th><td>{esc(d['unit_price'])} {esc(d['currency'])}</td></tr>
+<tr><th>{'Estimated Total' if en else 'الإجمالي التقديري'}</th><td>{esc(total_val)} {esc(d['currency'])}</td><th>{'Delivery Location' if en else 'التسليم'}</th><td>{esc(d['delivery_location'])}</td></tr>
+<tr><th>{'Payment Terms' if en else 'آلية الدفع'}</th><td>{esc(d['payment_method'])}</td><th>{'Qualification Status' if en else 'حالة التأهيل'}</th><td>{esc(d['status'])}</td></tr></table>
+<p style="margin-top:25px;font-size:13px;color:#444;">{f'Execution is subject to verified corporate documentation (LOI / POP / Payment Instrument) under {esc(APP_TITLE)} procedures.' if en else f'يخضع التنفيذ الفعلي لتأكيد الوثائق المعتمدة (LOI / POP / اتفاقية الدفع) وفق إجراءات {esc(APP_TITLE)}.'}</p>
 <script>window.print();</script></body></html>"""
 
 

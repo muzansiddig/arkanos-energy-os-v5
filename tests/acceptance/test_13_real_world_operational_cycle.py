@@ -383,6 +383,10 @@ def test_rw_03_ui_completeness_contract(monkeypatch, tmp_path):
     app_mod.init_db()
     cli = TestClient(app_mod.app)
     html = cli.get("/").text
+    # Removed topbar badges must not exist
+    assert 'id="sse_badge"' not in html
+    assert 'id="top_user_chip"' not in html
+    assert "إعادة الاتصال..." not in html
     for token in (
         "view_overview", "view_deals", "view_suppliers", "view_payments",
         "view_accounts", "view_receivables", "view_gl", "view_fx",
@@ -391,5 +395,25 @@ def test_rw_03_ui_completeness_contract(monkeypatch, tmp_path):
         "pnl_acct_transfer", "executeAccountTransfer",
         "changeUserRole", "resolveAnomaly", "readonly_freeze_banner",
         "/api/gl/financial-statements", "/api/accounts/transfer",
+        "lang_toggle_btn", "login_lang_btn", "toggleLang", "applyI18n",
+        '[dir="ltr"]', "Executive Dashboard", "General Ledger & Double-Entry Accounting",
     ):
         assert token in html, f"Missing UI operational element: {token}"
+
+    # Verify English printable documents (?lang=en -> dir="ltr")
+    _login(cli, "ceo", app_mod._seed_password("ARKANOS_CEO_PASS", "ceo"))
+    r_d = cli.post(
+        "/api/deals",
+        json={
+            "deal_type": "B2B_VESSEL", "client_name": "Atlas Fuel Co", "product": "EN590",
+            "volume": 50000, "unit_price": 700, "commission_or_margin": 12, "currency": "USD",
+            "delivery_location": "Port Sudan", "payment_method": "LC", "docs_stage": "FCO_SENT",
+        },
+        headers=HDR,
+    )
+    assert r_d.status_code == 200
+    did = r_d.json()["id"]
+    fco_en = cli.get(f"/api/docs/fco/{did}?lang=en")
+    assert fco_en.status_code == 200 and 'lang="en" dir="ltr"' in fco_en.text and "Full Corporate Offer" in fco_en.text
+    stmt_en = cli.get("/api/docs/statement?client=Atlas+Fuel+Co&lang=en")
+    assert stmt_en.status_code == 200 and 'lang="en" dir="ltr"' in stmt_en.text and "Customer Account Statement" in stmt_en.text

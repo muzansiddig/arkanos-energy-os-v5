@@ -11,6 +11,8 @@ Architecture:
   #gl, #fx, #trips, #fleet, #intelligence, #security
 """
 
+from ui_i18n import build_i18n_js
+
 UI_HTML = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -169,7 +171,7 @@ UI_HTML = """<!DOCTYPE html>
       background: transparent;
       color: var(--text-main);
       font-size: 13px; font-weight: 500; font-family: inherit;
-      cursor: pointer; text-align: right;
+      cursor: pointer; text-align: start;
       transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
     }
     .nav-item .ico { color: var(--text-sec); }
@@ -345,7 +347,7 @@ UI_HTML = """<!DOCTYPE html>
       background: var(--bg-main); border: 1px solid var(--border);
       border-radius: var(--r-md); padding: 15px 16px;
       display: flex; align-items: center; gap: 12px;
-      cursor: pointer; text-align: right; font-family: inherit;
+      cursor: pointer; text-align: start; font-family: inherit;
       transition: all 0.15s ease;
     }
     .quick-card:hover { border-color: var(--gold); background: var(--gold-pale); box-shadow: var(--shadow-sm); }
@@ -395,7 +397,7 @@ UI_HTML = """<!DOCTYPE html>
     /* Tables */
     .tbl-wrap { width: 100%; overflow-x: auto; }
     table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.8px; }
-    th, td { padding: 10px 9px; text-align: right; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th, td { padding: 10px 9px; text-align: start; border-bottom: 1px solid var(--border); vertical-align: middle; }
     thead th {
       background: var(--bg-sec); color: var(--text-sec); font-weight: 600; font-size: 12px;
       border-top: 1px solid var(--border); white-space: nowrap;
@@ -438,10 +440,21 @@ UI_HTML = """<!DOCTYPE html>
       box-shadow: 0 22px 48px rgba(37, 37, 37, 0.16);
     }
 
-    /* Responsive Breakpoints (Tablet & Mobile) */
+    /* Responsive Breakpoints (Tablet & Mobile) + LTR Support */
+    [dir="ltr"] #toast { left: auto; right: 20px; }
+    .lang-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-height: 34px; padding: 4px 12px; border-radius: 999px;
+      background: var(--gold-pale); border: 1px solid var(--gold-light);
+      color: var(--gold-text); font-size: 12px; font-weight: 700; font-family: inherit;
+      cursor: pointer; transition: all 0.14s ease; white-space: nowrap;
+    }
+    .lang-btn:hover { background: var(--gold); color: #FFFFFF; border-color: var(--gold); }
     @media (max-width: 1024px) {
       .sidebar { transform: translateX(100%); width: var(--sidebar-w) !important; }
+      [dir="ltr"] .sidebar { transform: translateX(-100%); }
       .sidebar.mobile-open { transform: translateX(0); box-shadow: -8px 0 32px rgba(0, 0, 0, 0.15); }
+      [dir="ltr"] .sidebar.mobile-open { transform: translateX(0); box-shadow: 8px 0 32px rgba(0, 0, 0, 0.15); }
       .main-col, .app-shell.collapsed .main-col { margin-inline-start: 0 !important; }
       .g-split { grid-template-columns: 1fr; }
       .tb-search { width: 170px; }
@@ -479,8 +492,11 @@ UI_HTML = """<!DOCTYPE html>
   <!-- Login Stage -->
   <div id="login_stage" class="login-stage">
     <div id="login_box">
-      <div class="login-emblem">
-        <svg class="ico ico-lg" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;">
+        <div class="login-emblem">
+          <svg class="ico ico-lg" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        </div>
+        <button type="button" id="login_lang_btn" class="lang-btn" onclick="toggleLang()" title="Switch Language">EN</button>
       </div>
       <h2>ARKANOS ENERGY OS</h2>
       <div class="login-sub">A Subsidiary of ARKANOS HOLDING · <span class="gold-badge">5.0-ENTERPRISE</span></div>
@@ -612,11 +628,7 @@ UI_HTML = """<!DOCTYPE html>
           <select id="display_cur" onchange="refresh()" style="width:auto;min-height:34px;padding:4px 10px;background:var(--bg-main);" title="عملة العرض">
             <option>USD</option><option>SAR</option><option>AED</option><option>SDG</option>
           </select>
-          <span id="sse_badge" class="warn" style="font-size:11px;">جاري الاتصال...</span>
-          <span class="user-chip" id="top_user_chip">
-            <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            <span id="top_user_name">—</span>
-          </span>
+          <button type="button" id="lang_toggle_btn" class="lang-btn" onclick="toggleLang()" title="Switch Language">EN</button>
         </div>
       </header>
 
@@ -1213,7 +1225,8 @@ UI_HTML = """<!DOCTYPE html>
 
     const conv = (amt, cur, to) => (RATES[cur] && RATES[to]) ? amt / RATES[cur] * RATES[to] : null;
     const eq = (amt, cur, to) => { if (cur === to) return ''; const v = conv(Number(amt), cur, to); return v === null ? ' <small>(بلا سعر)</small>' : ` <small style="color:var(--text-sec);">≈ <span class="cur-chip">${v.toLocaleString(undefined, {maximumFractionDigits: 2})} ${to}</span></small>`; };
-    const toast = (m) => { const e = $('toast'); e.innerText = m; e.style.display = 'block'; setTimeout(() => e.style.display = 'none', 3800); };
+    __I18N_SCRIPT__
+    const toast = (m) => { const e = $('toast'); e.innerText = translateText(String(m ?? '')); e.style.display = 'block'; setTimeout(() => e.style.display = 'none', 3800); };
     const genKey = () => (crypto && crypto.randomUUID) ? crypto.randomUUID() : ('k-' + Date.now() + '-' + Math.random().toString(36).slice(2));
     const BUSY_LOCKS = new Set();
     async function withBusy(lockKey, fn) {
@@ -1243,8 +1256,8 @@ UI_HTML = """<!DOCTYPE html>
       CURRENT_ROUTE = route;
       document.querySelectorAll('.page-view').forEach(p => p.classList.toggle('active', p.id === 'view_' + route));
       document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.route === route));
-      $('crumb_group').innerText = ROUTE_META[route][0];
-      $('crumb_title').innerText = ROUTE_META[route][1];
+      $('crumb_group').innerText = translateText(ROUTE_META[route][0]);
+      $('crumb_title').innerText = translateText(ROUTE_META[route][1]);
       toggleMobileSidebar(false);
       if (pushHash && location.hash !== '#' + route) history.replaceState(null, '', '#' + route);
       if (route === 'gl') loadGL();
@@ -1332,8 +1345,13 @@ UI_HTML = """<!DOCTYPE html>
       const role = d.user.role; CUR_ROLE = role;
       const ceo = role === 'holding_ceo', broker = role === 'broker', ops = role === 'dispatcher', acc = role === 'accountant';
 
-      $('role_badge').innerText = `${d.user.username} · ${role}`;
-      $('top_user_name').innerText = d.user.username;
+      const ROLE_NAMES = {
+        holding_ceo: t('المدير التنفيذي', 'Executive Director'),
+        accountant: t('المحاسب المالي', 'Financial Accountant'),
+        broker: t('وسيط الصفقات', 'Commercial Broker'),
+        dispatcher: t('مشرف العمليات والأسطول', 'Fleet Dispatcher'),
+      };
+      if ($('role_badge')) $('role_badge').innerText = ROLE_NAMES[role] || role;
 
       // Role-derived navigation visibility (backend enforces actual authorization)
       syncReadOnlyState();
@@ -1383,7 +1401,7 @@ UI_HTML = """<!DOCTYPE html>
         const lossCls = t.loss_pct > d.loss_tolerance_pct ? 'no' : 'ok';
         const delBtn = t.trip_status === 'IN_TRANSIT' && !broker && !acc
           ? `<button class="btn btn-sm" onclick="deliver(${Number(t.id)}, ${Number(t.loaded_liters)})">تسليم</button> <button class="btn btn-sec btn-sm" onclick="cancelTrip(${Number(t.id)})">إلغاء</button>` : '';
-        const wb = (broker || acc) ? '' : `<a href="/api/docs/waybill/${Number(t.id)}" target="_blank" rel="noopener">بوليصة</a>`;
+        const wb = (broker || acc) ? '' : `<a href="/api/docs/waybill/${Number(t.id)}?lang=${LANG}" target="_blank" rel="noopener">بوليصة</a>`;
         return `<tr><td>${esc(t.id)}</td><td><strong>${esc(t.truck_plate)}</strong></td><td>${esc(t.driver_name)}</td><td>${esc(t.route)}</td>
           <td>${esc(t.loaded_liters)}</td><td>${esc(t.delivered_liters ?? '-')}</td>
           <td><span class="${lossCls}">${esc(t.loss_liters)} (${esc(t.loss_pct)}%)</span></td>
@@ -1396,7 +1414,7 @@ UI_HTML = """<!DOCTYPE html>
         const cancelled = x.docs_stage === 'CANCELLED';
         const act = (cancelled || acc)
           ? (acc && !cancelled ? `<button class="btn btn-sec btn-sm" onclick="payDeal(${Number(x.id)})">تحصيل دفعة</button>` : '-')
-          : `<button class="btn btn-sec btn-sm" onclick="nextDoc(${Number(x.id)}, '${esc(x.docs_stage)}')">ترقية</button> <button class="btn btn-sec btn-sm" onclick="payDeal(${Number(x.id)})">دفعة</button> <button class="btn btn-neutral btn-sm" onclick="cancelDeal(${Number(x.id)})">إلغاء</button> <a href="/api/docs/fco/${Number(x.id)}" target="_blank" rel="noopener">FCO</a>`;
+          : `<button class="btn btn-sec btn-sm" onclick="nextDoc(${Number(x.id)}, '${esc(x.docs_stage)}')">ترقية</button> <button class="btn btn-sec btn-sm" onclick="payDeal(${Number(x.id)})">دفعة</button> <button class="btn btn-neutral btn-sm" onclick="cancelDeal(${Number(x.id)})">إلغاء</button> <a href="/api/docs/fco/${Number(x.id)}?lang=${LANG}" target="_blank" rel="noopener">FCO</a>`;
         return `<tr><td>#${esc(x.id)}</td><td>${esc(x.deal_type)}</td><td><strong>${esc(x.client_name)}</strong></td><td>${esc(x.product)}</td>
           <td>${esc(x.volume)}</td><td><span class="cur-chip">${(x.volume * x.commission_or_margin).toFixed(2)} ${esc(x.currency)}</span>${eq(x.volume * x.commission_or_margin, x.currency, disp)}</td>
           <td>${esc(x.docs_stage)}<br><small style="color:var(--text-sec);">${esc(x.paid_amount)} ${esc(x.currency)} · ${esc(x.settlement_status)}${x.due_date ? ' · استحقاق ' + esc(x.due_date) : ''}</small></td><td>${b}</td><td>${act}</td></tr>`;
@@ -1479,7 +1497,7 @@ UI_HTML = """<!DOCTYPE html>
       const role = CUR_ROLE;
       $('tb_pays').innerHTML = list.map(p => {
         const st = p.status === 'CONFIRMED' ? 'ok' : (p.status === 'PENDING' ? 'warn' : 'no');
-        let act = `<button class="btn btn-sec btn-sm" onclick="viewPay(${Number(p.id)})">عرض</button> <a href="/api/docs/voucher/${Number(p.id)}" target="_blank" rel="noopener">سند</a>`;
+        let act = `<button class="btn btn-sec btn-sm" onclick="viewPay(${Number(p.id)})">عرض</button> <a href="/api/docs/voucher/${Number(p.id)}?lang=${LANG}" target="_blank" rel="noopener">سند</a>`;
         if (role === 'holding_ceo' && p.status === 'PENDING') act += ` <button class="btn btn-sm" onclick="approvePay(${Number(p.id)})">اعتماد</button> <button class="btn btn-neutral btn-sm" onclick="rejectPay(${Number(p.id)})">رفض</button>`;
         if (role === 'holding_ceo' && p.status === 'CONFIRMED' && !p.reversal_of) act += ` <button class="btn btn-neutral btn-sm" onclick="reversePay(${Number(p.id)})">عكس</button>`;
         const link = p.deal_id ? 'صفقة #' + p.deal_id : (p.trip_id ? 'رحلة #' + p.trip_id : (p.supplier_id ? 'مورد #' + p.supplier_id : '-'));
@@ -1558,7 +1576,7 @@ UI_HTML = """<!DOCTYPE html>
 
         $('tb_recv').innerHTML = f.receivables.map(r => `<tr><td>#${Number(r.deal_id)}</td><td><strong>${esc(r.client_name)}</strong></td><td><strong class="cur-chip">${esc(r.balance.toLocaleString())} ${esc(r.currency)}</strong></td>
           <td><span class="${r.overdue ? 'no' : 'ok'}">${esc(r.due_date)} · ${r.overdue ? 'متأخرة ' + esc(r.days_past_due) + ' يوم' : esc(r.age_days) + ' يوم'} (${esc(r.bucket)})</span></td>
-          <td><a href="/api/docs/statement?client=${encodeURIComponent(r.client_name)}" target="_blank" rel="noopener">كشف</a></td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--text-sec);text-align:center;">لا توجد ذمم</td></tr>';
+          <td><a href="/api/docs/statement?client=${encodeURIComponent(r.client_name)}&lang=${LANG}" target="_blank" rel="noopener">كشف</a></td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--text-sec);text-align:center;">لا توجد ذمم</td></tr>';
 
         $('tb_flow').innerHTML = f.cashflow.map(r => `<tr><td>${esc(r.month)}</td><td><strong>${esc(r.currency)}</strong></td><td><span class="cur-chip">${esc(r.in.toLocaleString())}</span></td><td><span class="cur-chip">${esc(r.out.toLocaleString())}</span></td><td><strong class="cur-chip">${esc(r.net.toLocaleString())}</strong></td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--text-sec);text-align:center;">لا توجد حركة</td></tr>';
       } catch (e) { toast(e.message); }
@@ -1640,7 +1658,7 @@ UI_HTML = """<!DOCTYPE html>
     }
     async function closePeriod() {
       const code = $('per_code').value.trim();
-      if (!confirm(`تأكيد إغلاق الفترة المحاسبية ${code}؟ لن يُسمح بالترحيل إليها لاحقاً.`)) return;
+      if (!confirm(translateText(`تأكيد إغلاق الفترة المحاسبية ${code}؟ لن يُسمح بالترحيل إليها لاحقاً.`))) return;
       try { const r = await req(`/api/gl/periods/${encodeURIComponent(code)}/close`, { method: 'POST', body: JSON.stringify({ note: $('per_note').value }) }); toast(r.message); loadGL(); } catch (e) { toast(e.message); }
     }
     async function runBankRecon() {
@@ -1678,11 +1696,11 @@ UI_HTML = """<!DOCTYPE html>
     }
     async function toggleUser(uid) { try { await req(`/api/users/${uid}/toggle`, { method: 'POST' }); toast('تم تحديث حالة المستخدم وإلغاء جلساته النشطة'); loadUsers(); } catch (e) { toast(e.message); } }
     async function changeUserRole(uid, role) { try { const r = await req(`/api/users/${uid}/role`, { method: 'POST', body: JSON.stringify({ role }) }); toast(r.message); loadUsers(); } catch (e) { toast(e.message); loadUsers(); } }
-    async function resolveAnomaly(aid, status) { const note = prompt('ملاحظة الإجراء الرقابي:', status) ?? ''; try { const r = await req(`/api/security/anomalies/${aid}/status`, { method: 'POST', body: JSON.stringify({ status, note }) }); toast(r.message); loadEnterpriseIntel(true); } catch (e) { toast(e.message); } }
+    async function resolveAnomaly(aid, status) { const note = prompt(t('ملاحظة الإجراء الرقابي:'), status) ?? ''; try { const r = await req(`/api/security/anomalies/${aid}/status`, { method: 'POST', body: JSON.stringify({ status, note }) }); toast(r.message); loadEnterpriseIntel(true); } catch (e) { toast(e.message); } }
     async function executeAccountTransfer() {
       const fromId = parseInt($('tr_from').value), toId = parseInt($('tr_to').value), amt = $('tr_amt').value;
       if (isNaN(fromId) || isNaN(toId) || fromId === toId) { toast('اختر حسابين مختلفين للتحويل'); return; }
-      if (!confirm('تأكيد تنفيذ التحويل الداخلي وترحيل القيد في الأستاذ العام؟')) return;
+      if (!confirm(t('تأكيد تنفيذ التحويل الداخلي وترحيل القيد في الأستاذ العام؟'))) return;
       return withBusy('acct_transfer', async () => {
         try {
           const r = await req('/api/accounts/transfer', { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ from_account_id: fromId, to_account_id: toId, amount: amt, memo: $('tr_memo').value }) });
@@ -1709,21 +1727,21 @@ UI_HTML = """<!DOCTYPE html>
 
     /* ==================== STANDARD BUSINESS ACTIONS ==================== */
     async function addTrip() { return withBusy('add_trip', async () => { try { const r = await req('/api/trips', { method:'POST', body: JSON.stringify({ truck_plate: $('t_plate').value, driver_name: $('t_driver').value, route: $('t_route').value, loaded_liters: parseFloat($('t_lit').value), hours_used: parseFloat($('t_hrs').value || '0'), currency: $('t_cur').value, freight_revenue: parseFloat($('t_rev').value), fuel_cost: parseFloat($('t_fuel').value || '0'), driver_allowance: parseFloat($('t_alw').value || '0'), maintenance_reserve: $('t_m').value === '' ? null : parseFloat($('t_m').value) })}); toast(`تم الحفظ | صافي الربح: ${r.net_profit}`); refresh(); } catch (e) { toast(e.message); } }); }
-    async function deliver(id, loaded) { const inp = prompt('أدخل اللترات المُسلّمة فعلياً:', loaded); if (inp === null) return; try { const r = await req(`/api/trips/${id}/deliver`, { method:'POST', body: JSON.stringify({ delivered_liters: parseFloat(inp) }) }); toast(r.exceeds_tolerance ? `تنبيه: الفاقد تجاوز الحد (${r.loss_pct}%)` : `تم التسليم | الفاقد: ${r.loss_pct}%`); refresh(); } catch (e) { toast(e.message); } }
+    async function deliver(id, loaded) { const inp = prompt(t('أدخل اللترات المُسلّمة فعلياً:'), loaded); if (inp === null) return; try { const r = await req(`/api/trips/${id}/deliver`, { method:'POST', body: JSON.stringify({ delivered_liters: parseFloat(inp) }) }); toast(r.exceeds_tolerance ? `تنبيه: الفاقد تجاوز الحد (${r.loss_pct}%)` : `تم التسليم | الفاقد: ${r.loss_pct}%`); refresh(); } catch (e) { toast(e.message); } }
     async function addDeal() { return withBusy('add_deal', async () => { try { const r = await req('/api/deals', { method:'POST', body: JSON.stringify({ deal_type: $('d_type').value, client_name: $('d_cli').value, product: $('d_prd').value, volume: parseFloat($('d_vol').value), unit_price: parseFloat($('d_prc').value), commission_or_margin: parseFloat($('d_mrg').value), currency: $('d_cur').value, delivery_location: $('d_loc').value, payment_method: $('d_pay').value, due_date: $('d_due').value || null, supplier_id: $('d_sup').value ? parseInt($('d_sup').value) : null, override_margin: $('d_ovr').checked })}); toast(r.status); refresh(); } catch (e) { toast(e.message); } }); }
     async function nextDoc(id, cur) { const st = ['LOI_PENDING', 'FCO_SENT', 'NCNDA_IMFPA', 'POP_REVIEW', 'CONTRACTED']; const nxt = st[(st.indexOf(cur) + 1) % st.length]; try { await req(`/api/deals/${id}`, { method:'PATCH', body: JSON.stringify({ docs_stage: nxt }) }); refresh(); } catch (e) { toast(e.message); } }
-    async function addHoldingTransfer() { if (!confirm('تأكيد تحويل الأرباح إلى ARKANOS HOLDING؟')) return; return withBusy('holding_transfer', async () => { try { const r = await req('/api/holding/transfer', { method:'POST', headers:{'Idempotency-Key': genKey()}, body: JSON.stringify({ amount: parseFloat($('h_amt').value), currency: $('h_cur').value, allocation_target: $('h_tgt').value, notes: $('h_not').value })}); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
+    async function addHoldingTransfer() { if (!confirm(t('تأكيد تحويل الأرباح إلى ARKANOS HOLDING؟'))) return; return withBusy('holding_transfer', async () => { try { const r = await req('/api/holding/transfer', { method:'POST', headers:{'Idempotency-Key': genKey()}, body: JSON.stringify({ amount: parseFloat($('h_amt').value), currency: $('h_cur').value, allocation_target: $('h_tgt').value, notes: $('h_not').value })}); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
     async function addPayment() { return withBusy('add_payment', async () => { const cat = $('p_cat').value, acct = parseInt($('p_acct').value); if (isNaN(acct)) { toast('لا يوجد حساب مناسب للعملة وطريقة الدفع'); return; } try { const r = await req('/api/payments', { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ direction: PAY_RECEIPTS.includes(cat) ? 'IN' : 'OUT', category: cat, amount: $('p_amt').value, currency: $('p_cur').value, method: $('p_method').value, account_id: acct, deal_id: $('p_deal').value ? parseInt($('p_deal').value) : null, trip_id: $('p_trip').value ? parseInt($('p_trip').value) : null, supplier_id: $('p_sup').value ? parseInt($('p_sup').value) : null, counterparty: $('p_cp').value, reference: $('p_ref').value, note: $('p_note').value })}); toast(r.voucher_no + ' — ' + r.message); $('p_amt').value = ''; refresh(); } catch (e) { toast(e.message); } }); }
-    async function approvePay(id) { if (!confirm(`تأكيد اعتماد الدفعة #${id}؟`)) return; return withBusy(`approve_${id}`, async () => { try { const r = await req(`/api/payments/${id}/approve`, { method: 'POST', headers: {'Idempotency-Key': genKey()} }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
-    async function rejectPay(id) { const why = prompt('سبب الرفض:'); if (why === null) return; return withBusy(`reject_${id}`, async () => { try { const r = await req(`/api/payments/${id}/reject`, { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ reason: why }) }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
-    async function reversePay(id) { const why = prompt('سبب عكس الدفعة (إلزامي، 3 أحرف على الأقل):'); if (why === null) return; return withBusy(`reverse_${id}`, async () => { try { const r = await req(`/api/payments/${id}/reverse`, { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ reason: why }) }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
+    async function approvePay(id) { if (!confirm(translateText(`تأكيد اعتماد الدفعة #${id}؟`))) return; return withBusy(`approve_${id}`, async () => { try { const r = await req(`/api/payments/${id}/approve`, { method: 'POST', headers: {'Idempotency-Key': genKey()} }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
+    async function rejectPay(id) { const why = prompt(t('سبب الرفض:')); if (why === null) return; return withBusy(`reject_${id}`, async () => { try { const r = await req(`/api/payments/${id}/reject`, { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ reason: why }) }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
+    async function reversePay(id) { const why = prompt(t('سبب عكس الدفعة (إلزامي، 3 أحرف على الأقل):')); if (why === null) return; return withBusy(`reverse_${id}`, async () => { try { const r = await req(`/api/payments/${id}/reverse`, { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ reason: why }) }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }); }
     async function addAccount() { return withBusy('add_account', async () => { try { const r = await req('/api/accounts', { method: 'POST', headers: {'Idempotency-Key': genKey()}, body: JSON.stringify({ name: $('acc_name').value, type: $('acc_type').value, currency: $('acc_cur').value, bank_name: $('acc_bank').value, account_ref: $('acc_ref').value }) }); toast(r.message); $('acc_name').value = ''; $('acc_ref').value = ''; refresh(); } catch (e) { toast(e.message); } }); }
     async function toggleAccount(id) { try { await req(`/api/accounts/${id}/toggle`, { method: 'POST' }); refresh(); } catch (e) { toast(e.message); } }
     async function verifyAudit() { try { const r = await req('/api/audit/verify'); toast(r.ok ? `سجل التدقيق سليم (${r.checked} سطر موثّق)` : `خلل في السجل (${r.reason}) عند السطر #${r.broken_at}`); } catch (e) { toast(e.message); } }
     async function createCheckpoint() { try { const r = await req('/api/audit/checkpoint', { method: 'POST' }); toast(`تم توثيق نقطة تحقق #${r.checkpoint_id} حتى السطر #${r.max_audit_id}`); } catch (e) { toast(e.message); } }
     async function setFx() { const v = parseFloat($('fx_val').value); if (isNaN(v) || v <= 0) { toast('أدخل سعرًا صالحًا'); return; } try { const r = await req('/api/fx', { method:'POST', body: JSON.stringify({ currency: $('fx_cur').value, per_usd: v }) }); toast(r.message); $('fx_val').value = ''; refresh(); } catch (e) { toast(e.message); } }
-    async function cancelTrip(id) { if (!confirm('إلغاء هذه الرحلة؟')) return; try { const r = await req(`/api/trips/${id}/cancel`, { method:'POST' }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }
-    async function cancelDeal(id) { if (!confirm('إلغاء هذه الصفقة؟')) return; try { await req(`/api/deals/${id}`, { method:'PATCH', body: JSON.stringify({ docs_stage: 'CANCELLED' }) }); toast('تم الإلغاء'); refresh(); } catch (e) { toast(e.message); } }
+    async function cancelTrip(id) { if (!confirm(t('إلغاء هذه الرحلة؟'))) return; try { const r = await req(`/api/trips/${id}/cancel`, { method:'POST' }); toast(r.message); refresh(); } catch (e) { toast(e.message); } }
+    async function cancelDeal(id) { if (!confirm(t('إلغاء هذه الصفقة؟'))) return; try { await req(`/api/deals/${id}`, { method:'PATCH', body: JSON.stringify({ docs_stage: 'CANCELLED' }) }); toast('تم الإلغاء'); refresh(); } catch (e) { toast(e.message); } }
     function payDeal(id) {
       if (CUR_ROLE !== 'holding_ceo' && CUR_ROLE !== 'accountant') { toast('تسجيل الدفعات من صلاحية المحاسب أو المدير التنفيذي'); return; }
       navigate('payments');
@@ -1733,7 +1751,7 @@ UI_HTML = """<!DOCTYPE html>
       $('p_amt').focus();
     }
     async function addMaint() { try { await req('/api/maintenance', { method:'POST', body: JSON.stringify({ truck_plate: $('m_plate').value, service_type: $('m_type').value, cost: parseFloat($('m_cost').value), currency: $('m_cur').value, hours_at_service: parseFloat($('m_hrs').value || '0') })}); toast('تم تسجيل الصيانة'); refresh(); } catch (e) { toast(e.message); } }
-    async function changePassword() { const o = prompt('كلمة المرور الحالية:'); if (o === null) return; const n = prompt('كلمة المرور الجديدة (10 أحرف على الأقل):'); if (n === null) return; try { const r = await req('/api/auth/change-password', { method:'POST', body: JSON.stringify({ old_password: o, new_password: n }) }); toast(r.message); } catch (e) { toast(e.message); } }
+    async function changePassword() { const o = prompt(t('كلمة المرور الحالية:')); if (o === null) return; const n = prompt(t('كلمة المرور الجديدة (10 أحرف على الأقل):')); if (n === null) return; try { const r = await req('/api/auth/change-password', { method:'POST', body: JSON.stringify({ old_password: o, new_password: n }) }); toast(r.message); } catch (e) { toast(e.message); } }
     async function addTruck() { try { await req('/api/trucks', { method:'POST', body: JSON.stringify({ plate_number: $('tk_p').value, service_interval_hours: parseFloat($('tk_i').value) }) }); toast('تمت الإضافة'); refresh(); } catch (e) { toast(e.message); } }
     async function addSupplier() { try { await req('/api/suppliers', { method:'POST', body: JSON.stringify({ name: $('sp_n').value, country: $('sp_c').value, supply_mode: 'VESSEL', chain_hops: 1, pop_verified: false }) }); toast('تمت الإضافة'); refresh(); } catch (e) { toast(e.message); } }
 
@@ -1742,9 +1760,7 @@ UI_HTML = """<!DOCTYPE html>
       if (SSE_SRC || typeof EventSource === 'undefined') return;
       try {
         SSE_SRC = new EventSource('/api/events/stream');
-        SSE_SRC.addEventListener('connected', () => { $('sse_badge').className = 'ok'; $('sse_badge').innerText = '✓ متصل مباشر'; });
         ['payment.created', 'payment.approved', 'payment.reversed', 'fx.updated', 'market.ingested', 'anomaly.detected'].forEach(ev => SSE_SRC.addEventListener(ev, () => refresh()));
-        SSE_SRC.onerror = () => { $('sse_badge').className = 'warn'; $('sse_badge').innerText = 'إعادة الاتصال...'; };
       } catch (_) {}
     }
 
@@ -1779,6 +1795,7 @@ UI_HTML = """<!DOCTYPE html>
       } catch (e) { toast(e.message); }
     }
 
+    applyI18n(document.body);
     (async () => {
       try {
         await req('/api/auth/me');
@@ -1786,8 +1803,11 @@ UI_HTML = """<!DOCTYPE html>
         $('app').classList.remove('hidden');
         await refresh();
         navigate(location.hash.replace('#', '') || 'overview', false);
-      } catch (_) {}
+        applyI18n(document.body);
+      } catch (_) {
+        applyI18n(document.body);
+      }
     })();
   </script>
 </body>
-</html>"""
+</html>""".replace("__I18N_SCRIPT__", build_i18n_js())
