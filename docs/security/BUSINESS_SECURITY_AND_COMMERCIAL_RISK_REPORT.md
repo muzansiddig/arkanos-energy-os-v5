@@ -1,0 +1,11 @@
+# ARKANOS ENERGY OS — Business Security & Commercial Risk Report
+
+## 1. Domain-by-Domain Commercial Risk Assessment
+
+| Domain | Key Threats | Current System Controls | Remaining Business Controls Required |
+|---|---|---|---|
+| **Supplier Security** | Fake suppliers, duplicate suppliers, unauthorized bank-detail swap (BEC), supplier concentration | `holding_ceo`/`broker` creation audited; `pop_verified` flag & `chain_hops` tracked; `SUPPLIER_PAYMENT` requires valid `supplier_id` | Mandatory offline KYC/KYB verification & out-of-band callback before adding/changing supplier bank details; supplier master change approval workflow |
+| **Customer & Receivables Security** | Credit default, overdue aging abuse, impersonation, unauthorized cancellation | Deal qualification rejects `UNVERIFIED` payment methods & sub-minimum volumes (`<5,000` MT vessel / `<10,000` L truck/drum); contractual `due_date` + overdue alerts + Customer Statements | Enforce credit limits per customer; formalize executive policy on cancelling deals with confirmed receipts |
+| **Deal & Contract Security** | Margin erosion/manipulation, backdating, unapproved discounts | Per-deal-type `MARGIN_FLOORS` enforced on backend; only `holding_ceo` can set `override_margin=True`, logged and alerted for 7 days; direct `paid_amount` tampering blocked | Attach signed contract/LOI/POP cryptographic document hashes to deals in future release |
+| **Logistics & Fleet Security** | Fuel theft/pilferage, inflated loss claims, fake trips, waybill tampering | Truck plate must exist; trip hours added ONLY on confirmed delivery; `delivered_liters <= loaded_liters`; `LOSS_TOLERANCE_PCT` (0.50%) alert; `>72h` delayed transit alert; manual `payment_collected` blocked | Independent weighbridge/flow-meter receipt verification & GPS telematics integration (when hardware available) |
+| **Commercial Intelligence Protection** | Insider exfiltration of customer list, margins, supplier pricing, volumes | Strict role isolation: `dispatcher` cannot see deals/suppliers/margins; `broker` cannot see trip profits/finance/trucks; `accountant` cannot see trip profits or export deals; `audit_logs` restricted to `holding_ceo` | Audit-log every CSV export download event (recommended enhancement); enforce NDA & DLP controls on endpoints |

@@ -1,0 +1,128 @@
+# =====================================================================
+# ARKANOS ENERGY OS v5.0-ENTERPRISE — Production Deployment Compose
+# Enforces ARKANOS_ENV=production fail-safe checks, non-root containers,
+# read-only rootfs, cap_drop ALL, log rotation, resource limits,
+# PostgreSQL 16 internal-only network, and Nginx TLS termination.
+# =====================================================================
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: arkanos_energy
+      POSTGRES_USER: arkanos_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set strong POSTGRES_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - log_statement=ddl
+      - -c
+      - log_min_duration_statement=500
+    volumes:
+      - pg_prod_data:/var/lib/postgresql/data
+      - ../migrations/001_v5_enterprise_postgres.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arkanos_app -d arkanos_energy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
+    networks:
+      - arkanos_internal
+
+  arkanos-app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ARKANOS_ENV: production
+      ARKANOS_DATABASE_URL: postgresql://arkanos_app:${POSTGRES_PASSWORD}@postgres:5432/arkanos_energy
+      ARKANOS_CEO_PASS: ${ARKANOS_CEO_PASS:?Set strong ARKANOS_CEO_PASS}
+      ARKANOS_ACC_PASS: ${ARKANOS_ACC_PASS:?Set strong ARKANOS_ACC_PASS}
+      ARKANOS_BROKER_PASS: ${ARKANOS_BROKER_PASS:?Set strong ARKANOS_BROKER_PASS}
+      ARKANOS_OPS_PASS: ${ARKANOS_OPS_PASS:?Set strong ARKANOS_OPS_PASS}
+      ARKANOS_WEBHOOK_SECRET: ${ARKANOS_WEBHOOK_SECRET:?Set 32+ char ARKANOS_WEBHOOK_SECRET}
+      ARKANOS_AUDIT_SIGNING_KEY: ${ARKANOS_AUDIT_SIGNING_KEY:?Set 32+ char ARKANOS_AUDIT_SIGNING_KEY}
+      ARKANOS_AUDIT_CHECKPOINT_FILE: /var/lib/arkanos/audit_checkpoints.jsonl
+      ARKANOS_BACKUP_KEY: ${ARKANOS_BACKUP_KEY:?Set Fernet ARKANOS_BACKUP_KEY}
+      ARKANOS_COOKIE_SECURE: "1"
+      ARKANOS_TRUST_PROXY: "1"
+      ARKANOS_LOG_LEVEL: INFO
+    volumes:
+      - audit_prod_anchor:/var/lib/arkanos
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
+    networks:
+      - arkanos_internal
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: always
+    depends_on:
+      arkanos-app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${ARKANOS_TLS_CERT_DIR:-./certs}:/etc/nginx/certs:ro
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
+    networks:
+      - arkanos_internal
+
+volumes:
+  pg_prod_data:
+  audit_prod_anchor:
+
+networks:
+  arkanos_internal:
+    driver: bridge

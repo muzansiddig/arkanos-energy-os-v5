@@ -1,0 +1,42 @@
+# ARKANOS ENERGY OS v5.0-ENTERPRISE — Known Issues, Engineering Corrections & Deviations
+
+## 1. Documented Deviations & Engineering Corrections vs Reference v5.0 Script
+
+Every deviation from the reference `arkanos_energy_os_v5_0_fixed.py` and `test_arkanos_v5_0_fixed.py` is documented below:
+
+| # | Area | Reference v5.0 Script Behavior | v5.0-ENTERPRISE Engineering Correction | Rationale / Impact |
+|---|---|---|---|---|
+| 1 | **CRITICAL BUG FIX: Reversal Account Balance** | `reverse_payment()` set original `status = 'REVERSED'` AND inserted a `CONFIRMED` counter-entry, while `account_balance()` summed `WHERE status = 'CONFIRMED'` only. This double-subtracted the reversed amount (8,000 − 3,000 became 2,000 instead of 5,000, contradicting `cashflow` net of 5,000!). `test_arkanos_v5_0_fixed.py` L140 asserted `== 2000`. | `account_balance_minor()` and `cashflow` both use `EFFECTIVE_LEDGER_FILTER` (counting `CONFIRMED` entries plus `REVERSED` originals that have a linked `CONFIRMED` counter-entry). Also blocks reversing a reversal entry (`reversal_of IS NOT NULL`). | Eliminates a critical double-subtraction accounting defect. Account balance now accurately equals `5,000.0` (matching `cashflow` net `5,000.0`). Backward-compatible with any legacy `REVERSED` row lacking a counter-entry. |
+| 2 | **Financial Precision (Sec 19.1)** | Used Python `float` and SQLite `REAL` for financial arithmetic. | Added `Decimal` (`ROUND_HALF_UP`, 2 dp for amounts / 6 dp for FX) and `payments.amount_minor INTEGER` exact minor-unit storage. Added `allow_inf_nan=False` to all numeric Pydantic models. | Eliminates binary floating-point drift on repeated additions, conversions, and large amounts while preserving numeric JSON API compatibility. |
+| 3 | **Historical FX Metadata (Sec 19.2)** | Stored only raw `fx_snapshot_json` dict (`{"USD": 1.0, ...}`). | Added `fx_rate_used`, `fx_rate_source`, `fx_effective_at`, `usd_equivalent_minor`, and structured `fx_snapshot_json` (with `rates`, `meta`, `captured_at`). | Full historical auditability and reproducible historical reports. |
+| 4 | **Pending Outgoing Balance Reservation (Sec 8.6 & 19.5)** | Allowed auto-confirmed outgoing payments to spend balance even when pending outgoing payments were awaiting approval. | Added `pending_out_reserved` and `available_balance = confirmed_balance - pending_out_reserved` per account. Auto-confirmed outgoing payments check `available_balance`; executive approval checks `confirmed_balance`. | Prevents double-spending funds reserved for pending approvals while preserving original behavior allowing over-threshold requests to enter the approval queue. |
+| 5 | **Idempotency (Sec 19.6)** | Not implemented. | Added `idempotency_keys` table and optional `Idempotency-Key` header support inside `BEGIN IMMEDIATE` transactions (replay returns cached response + `X-Idempotent-Replay: true`; payload mismatch returns `409 Conflict`). | Prevents duplicate payments on network retries or double-clicks. |
+| 6 | **DB Integrity Constraints & WAL (Sec 5.5 & 19.8)** | `payments` and `payment_accounts` lacked `FOREIGN KEY`, `UNIQUE(voucher_no)`, `CHECK`, and indexes; no WAL/busy_timeout. | Added `FOREIGN KEY (... ON DELETE RESTRICT)`, `UNIQUE(voucher_no)`, enum/positivity `CHECK` constraints, query indexes, `PRAGMA journal_mode=WAL`, and `PRAGMA busy_timeout=5000`. | Enforces referential and domain integrity at the database engine level. |
+| 7 | **Payment History Filtering & Complete CSV Export (Sec 7.7)** | Only `/api/finance` returned latest 200 payments; no search/filter/detail endpoints; CSV export unfiltered. | Preserved `/api/finance` contract (`PAGE_LIMIT=200`) and added `GET /api/payments` (full search/filter/pagination), `GET /api/payments/{pid}`, `GET /api/accounts`, and filtered `GET /api/export/payments.csv` (exports ALL matching rows without 200-row cap). | Prevents silent export truncation and provides full operational payment search/inspection. |
+| 8 | **Audit Missing-Hash Detection (Sec 16)** | `WHERE row_hash IS NOT NULL` could miss tail-row NULL hashes. | Scans all `audit_logs` in ID order, counts legacy pre-v5 prefix (`unhashed_legacy_count`), and fails verification (`reason = "MISSING_HASH"`) if any row after chain start lacks a valid SHA-256 hash. | Closes missing-hash blind spot while remaining compatible with migrated v4.3 DBs. |
+| 9 | **Alerts Entity Links & Safe JSON Parsing (Sec 17)** | Alerts lacked entity IDs and used `LIKE '%"override": true%'`. | Added `entity` and `entity_id` to every alert and parsed `details_json` via `json.loads()`. | Links every alert to its exact entity and avoids JSON spacing fragility. |
+| 10 | **Default Account Seeding (Sec 19.7)** | Checked `SELECT 1 FROM payment_accounts` on every startup. | Tracked `default_accounts_initialized` in `schema_meta` + `system_code` unique column in `migrate_v4_3_to_v5_0.py`. | Safe initial seeding without duplicating or overwriting manually configured accounts on restarts. |
+| 11 | **Frontend `req()` CSRF Header Merge Defect (Browser UAT Discovery)** | Initial v5.0 UI spread `...opts` after default `headers`, causing `Idempotency-Key` calls to drop `X-Requested-With: arkanos` & `Content-Type: application/json` (`403 CSRF`). | Fixed `req()` via `const { headers = {}, ...rest } = opts`, raised `#acc_ref` maxlength to 24, scoped `#pnl_fleet_sup`/`#box_add_truck`/`#box_add_sup`, improved overdue display, added regression check in `test_16`, and re-verified 11/11 in live browser UAT. | Eliminated complete browser blocker on account creation, payments, approvals, rejections, reversals, and holding transfers. |
+| 12 | **Operational Readiness: Structured Logging & `/api/health`** | Reference script lacked structured logging and health check endpoint. | Added `ARKANOS_LOG_LEVEL` structured logging (`arkanos.energy`) and read-only `GET /api/health`. | Enables production monitoring and troubleshooting without leaking secrets. |
+
+---
+
+## 2. Known Issues & Architectural Scope Boundaries
+
+1. **Not a Full Double-Entry General Ledger (GL) ERP**:
+   - As noted in the v5.0 scope, this release is an operational payment, approval, receivables, cash-flow, and controls upgrade. It does NOT include a Chart of Accounts, double-entry journal postings, trial balance, bank statement reconciliation, opening balance equity entries, or full LC/SBLC lifecycle state machines.
+2. **SQLite Concurrency Ceiling**:
+   - WAL mode + `BEGIN IMMEDIATE` + `busy_timeout=5000` handles moderate single-node concurrency reliably, but SQLite allows only one writer at a time. High-throughput multi-instance deployments require migrating persistence to PostgreSQL and moving `SESSIONS`/`LOGIN_ATTEMPTS` to Redis.
+3. **In-Memory Session Persistence**:
+   - Restarting the server invalidates active user sessions (`SESSIONS` dict). Must run single-worker (`--workers 1`) until session storage is externalized.
+4. **Audit Chain Admin Threat Model**:
+   - An attacker with direct write access to the SQLite file can rewrite history and recalculate hashes. External WORM/SIEM hash anchoring is required for regulatory immutability.
+
+---
+
+## 3. Open Business Decisions Required Before Production Cutover
+
+1. **Cancelling Deals with Confirmed Payments**: Currently `PATCH /api/deals/{id}` allows changing `docs_stage` to `CANCELLED` even if confirmed receipts exist on the deal (preserving v4.3 deal workflow). Business stakeholders should decide whether cancellation should be blocked until all confirmed receipts are reversed, or automatically trigger a credit-note/refund workflow.
+2. **Holding Transfers vs Payment Accounts**: Currently `POST /api/holding/transfer` records transfers to `holding_transfers` independently (preserving v4.3). Business stakeholders should decide whether holding transfers should also deduct from a specific `payment_accounts` record via `payments`.
+3. **Over-Threshold Payment Policy for CEO**: Currently CEO-created payments auto-confirm immediately (consistent with reference v5.0 script). If four-eyes dual control is desired even for CEO-initiated disbursements above a higher limit, a dual-executive approval policy must be defined.
+4. **Receivable Overdue Threshold vs Contractual Due Date**: Deals without an explicit `due_date` default to `created_at + ARKANOS_RECEIVABLE_DUE_DAYS` (30 days), explicitly labeled `due_date_source: "default_30d"`. Existing legacy deals should be reviewed to assign contractual `due_date` values where applicable.

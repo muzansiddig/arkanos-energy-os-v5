@@ -1,0 +1,85 @@
+# =====================================================================
+# ARKANOS ENERGY OS v5.0-ENTERPRISE — Staging Deployment Compose
+# =====================================================================
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: arkanos_staging
+      POSTGRES_USER: arkanos_staging
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - pg_staging_data:/var/lib/postgresql/data
+      - ../migrations/001_v5_enterprise_postgres.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arkanos_staging -d arkanos_staging"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - arkanos_staging_net
+
+  arkanos-app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ARKANOS_ENV: staging
+      ARKANOS_DATABASE_URL: postgresql://arkanos_staging:${POSTGRES_PASSWORD}@postgres:5432/arkanos_staging
+      ARKANOS_CEO_PASS: ${ARKANOS_CEO_PASS:?Set ARKANOS_CEO_PASS}
+      ARKANOS_ACC_PASS: ${ARKANOS_ACC_PASS:?Set ARKANOS_ACC_PASS}
+      ARKANOS_BROKER_PASS: ${ARKANOS_BROKER_PASS:?Set ARKANOS_BROKER_PASS}
+      ARKANOS_OPS_PASS: ${ARKANOS_OPS_PASS:?Set ARKANOS_OPS_PASS}
+      ARKANOS_WEBHOOK_SECRET: ${ARKANOS_WEBHOOK_SECRET:?Set ARKANOS_WEBHOOK_SECRET}
+      ARKANOS_AUDIT_SIGNING_KEY: ${ARKANOS_AUDIT_SIGNING_KEY:?Set ARKANOS_AUDIT_SIGNING_KEY}
+      ARKANOS_AUDIT_CHECKPOINT_FILE: /var/lib/arkanos/audit_checkpoints.jsonl
+      ARKANOS_BACKUP_KEY: ${ARKANOS_BACKUP_KEY:?Set ARKANOS_BACKUP_KEY}
+      ARKANOS_COOKIE_SECURE: "1"
+      ARKANOS_TRUST_PROXY: "1"
+      ARKANOS_LOG_LEVEL: INFO
+    ports:
+      - "127.0.0.1:8080:8000"
+    volumes:
+      - audit_staging_anchor:/var/lib/arkanos
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - arkanos_staging_net
+
+volumes:
+  pg_staging_data:
+  audit_staging_anchor:
+
+networks:
+  arkanos_staging_net:
+    driver: bridge

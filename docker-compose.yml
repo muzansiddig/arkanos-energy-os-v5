@@ -1,0 +1,61 @@
+# =====================================================================
+# ARKANOS ENERGY OS v5.0-ENTERPRISE — Production Docker Compose Stack
+# PostgreSQL 16 + Redis 7 (optional cache/future session bus) + App
+# =====================================================================
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: arkanos_energy
+      POSTGRES_USER: arkanos_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./migrations/001_v5_enterprise_postgres.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arkanos_app -d arkanos_energy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - arkanos_internal
+
+  arkanos-app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ARKANOS_DATABASE_URL: postgresql://arkanos_app:${POSTGRES_PASSWORD}@postgres:5432/arkanos_energy
+      ARKANOS_CEO_PASS: ${ARKANOS_CEO_PASS:?Set ARKANOS_CEO_PASS}
+      ARKANOS_ACC_PASS: ${ARKANOS_ACC_PASS:?Set ARKANOS_ACC_PASS}
+      ARKANOS_BROKER_PASS: ${ARKANOS_BROKER_PASS:?Set ARKANOS_BROKER_PASS}
+      ARKANOS_OPS_PASS: ${ARKANOS_OPS_PASS:?Set ARKANOS_OPS_PASS}
+      ARKANOS_WEBHOOK_SECRET: ${ARKANOS_WEBHOOK_SECRET:?Set ARKANOS_WEBHOOK_SECRET}
+      ARKANOS_AUDIT_SIGNING_KEY: ${ARKANOS_AUDIT_SIGNING_KEY:?Set ARKANOS_AUDIT_SIGNING_KEY}
+      ARKANOS_AUDIT_CHECKPOINT_FILE: /var/lib/arkanos/audit_checkpoints.jsonl
+      ARKANOS_BACKUP_KEY: ${ARKANOS_BACKUP_KEY:-}
+      ARKANOS_COOKIE_SECURE: "1"
+      ARKANOS_TRUST_PROXY: "1"
+      ARKANOS_LOG_LEVEL: INFO
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - audit_anchor:/var/lib/arkanos
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - arkanos_internal
+
+volumes:
+  pg_data:
+  audit_anchor:
+
+networks:
+  arkanos_internal:
+    driver: bridge

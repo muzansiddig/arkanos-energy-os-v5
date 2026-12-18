@@ -1,0 +1,28 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.venv/
+venv/
+
+# Local databases, backups, encrypted artifacts & logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.enc
+*.log
+backups/
+
+# Secrets & local environment overrides
+.env
+.env.*
+!.env.example
+
+# Build & delivery archives
+*.zip
+.vercel/
