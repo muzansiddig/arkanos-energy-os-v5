@@ -78,7 +78,7 @@ from data_platform import (
     record_fx_snapshot,
     run_ai_intelligence_query,
 )
-from db_layer import db_backend_info, is_pg_conn, lock_row_for_update, open_connection, run_with_deadlock_retry
+from db_layer import db_backend_info, is_pg_conn, is_postgres_url, lock_row_for_update, open_connection, run_with_deadlock_retry
 from migrate_v4_3_to_v5_0 import SCHEMA_VERSION, migrate_connection
 from security_engine import (
     check_db_rate_limit,
@@ -518,6 +518,44 @@ def init_db():
 init_db()
 
 
+def _serverless_session_key() -> bytes:
+    raw = (
+        os.getenv("ARKANOS_SESSION_SECRET", "").strip()
+        or os.getenv("ARKANOS_AUDIT_SIGNING_KEY", "").strip()
+        or os.getenv("ARKANOS_CEO_PASS", "").strip()
+        or "arkanos-vercel-ephemeral-session-key"
+    )
+    return hashlib.sha256(f"arkanos-sess-v5:{raw}".encode("utf-8")).digest()
+
+
+def _sign_serverless_token(uid: int, username: str, role: str, exp: float) -> str:
+    payload = f"{uid}|{username}|{role}|{int(exp)}|{secrets.token_hex(8)}"
+    sig = hmac.new(_serverless_session_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"v5s.{payload}.{sig}"
+
+
+def _verify_serverless_token(token: str) -> Optional[dict]:
+    if not token.startswith("v5s."):
+        return None
+    parts = token.split(".", 2)
+    if len(parts) != 3:
+        return None
+    _, payload, sig = parts
+    expected = hmac.new(_serverless_session_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(sig, expected):
+        return None
+    fields = payload.split("|")
+    if len(fields) != 5:
+        return None
+    try:
+        uid, uname, role, exp_i = int(fields[0]), fields[1], fields[2], int(fields[3])
+    except ValueError:
+        return None
+    if exp_i < time.time():
+        return None
+    return {"id": uid, "username": uname, "role": role, "exp": float(exp_i)}
+
+
 def get_current_user(request: Request, authorization: Optional[str] = Header(default=None)) -> dict:
     token = request.cookies.get("arkanos_energy_session")
     if not token and authorization and authorization.lower().startswith("bearer "):
@@ -543,10 +581,21 @@ def get_current_user(request: Request, authorization: Optional[str] = Header(def
     # Fallback to persistent DB-backed session (survives restarts & multi-worker)
     with db() as conn:
         db_sess = load_session(conn, token)
-    if not db_sess:
-        raise HTTPException(status_code=401, detail="يرجى تسجيل الدخول أولاً")
-    SESSIONS[token] = db_sess
-    return {"id": db_sess["id"], "username": db_sess["username"], "role": db_sess["role"]}
+    if db_sess:
+        SESSIONS[token] = db_sess
+        return {"id": db_sess["id"], "username": db_sess["username"], "role": db_sess["role"]}
+
+    # Stateless HMAC session continuity ONLY for ephemeral Vercel serverless mode without shared Postgres
+    if _IS_VERCEL and not is_postgres_url():
+        sl_sess = _verify_serverless_token(token)
+        if sl_sess is not None:
+            with db() as conn:
+                urow = conn.execute("SELECT id, username, role, is_active FROM users WHERE username = ?", (sl_sess["username"],)).fetchone()
+            if urow and urow["is_active"] == 1:
+                resolved = {"id": urow["id"], "username": urow["username"], "role": urow["role"], "exp": sl_sess["exp"]}
+                SESSIONS[token] = resolved
+                return {"id": resolved["id"], "username": resolved["username"], "role": resolved["role"]}
+    raise HTTPException(status_code=401, detail="يرجى تسجيل الدخول أولاً")
 
 
 def require_role(*allowed_roles: str):
@@ -907,8 +956,12 @@ def login(req: LoginIn, request: Request, response: Response):
                 log_audit(conn, uname[:64], "LOGIN_MFA_FAILED", "user", row["id"], {"ip": ip})
             raise HTTPException(status_code=401, detail="رمز التحقق الثنائي (MFA/TOTP) مطلوب أو غير صحيح")
     LOGIN_ATTEMPTS.pop(key, None)
-    token = secrets.token_urlsafe(32)
     exp = time.time() + SESSION_TTL
+    token = (
+        _sign_serverless_token(row["id"], row["username"], row["role"], exp)
+        if (_IS_VERCEL and not is_postgres_url())
+        else secrets.token_urlsafe(32)
+    )
     SESSIONS[token] = {"id": row["id"], "username": row["username"], "role": row["role"], "exp": exp}
     with db() as conn:
         clear_failed_attempts(conn, key)
