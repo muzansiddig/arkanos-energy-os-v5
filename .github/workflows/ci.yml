@@ -60,9 +60,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install PostgreSQL client & Python dependencies
+      - name: Install PostgreSQL ${{ matrix.pg_version }} client & Python dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y postgresql-client
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-${{ matrix.pg_version }}
+          echo "/usr/lib/postgresql/${{ matrix.pg_version }}/bin" >> "$GITHUB_PATH"
           python -m pip install -r requirements.txt "psycopg[binary,pool]>=3.2"
       - name: Apply migrations 001..004 (plus idempotent re-run) & run full PG${{ matrix.pg_version }} acceptance suite
         env:
@@ -83,8 +91,11 @@ jobs:
       - name: Execute encrypted pg_dump / pg_restore DR drill on PG${{ matrix.pg_version }}
         env:
           ARKANOS_DATABASE_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
+          ARKANOS_DR_TARGET_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci_dr
           PGPASSWORD: ci_strong_password_123
         run: |
+          psql -h 127.0.0.1 -U arkanos_ci -d postgres -c "DROP DATABASE IF EXISTS arkanos_ci_dr;"
+          psql -h 127.0.0.1 -U arkanos_ci -d postgres -c "CREATE DATABASE arkanos_ci_dr;"
           python -c "
           import os, tempfile
           from cryptography.fernet import Fernet
@@ -93,6 +104,6 @@ jobs:
           with tempfile.TemporaryDirectory() as td:
               manifest = bm.create_postgres_backup(os.environ['ARKANOS_DATABASE_URL'], td)
               print('Backup created:', manifest['sha256'], manifest['size_bytes'])
-              bm.restore_postgres_backup(manifest['file'], os.environ['ARKANOS_DATABASE_URL'])
-              print('PostgreSQL restore verified!')
+              bm.restore_postgres_backup(manifest['file'], os.environ['ARKANOS_DR_TARGET_URL'])
+              print('PostgreSQL isolated restore verified!')
           "

@@ -37,6 +37,7 @@ def _reload_app_for_pg(monkeypatch, pg_url: str, *, session_secret: str = "rw-pr
     close_postgres_pools()
     monkeypatch.setenv("ARKANOS_ENV", "production")
     monkeypatch.setenv("ARKANOS_COOKIE_SECURE", "1")
+    monkeypatch.setenv("ARKANOS_RESET_PASSWORDS", "1")
     monkeypatch.setenv("ARKANOS_BACKUP_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
     monkeypatch.setenv("DATABASE_URL", pg_url)
     monkeypatch.setenv("ARKANOS_DATABASE_URL", pg_url)
@@ -65,10 +66,47 @@ def _login(client: TestClient, username: str, password: str):
     return r.json()
 
 
+from urllib.parse import urlparse, urlunparse
+from contextlib import contextmanager
+
+
+@contextmanager
+def _isolated_pg_db(base_url: str):
+    """Create a fresh isolated PostgreSQL database, apply migrations 001..004, and drop it after the test."""
+    import psycopg
+
+    parsed = urlparse(base_url)
+    admin_url = urlunparse(parsed._replace(path="/postgres"))
+    iso_db = f"arkanos_rw_{uuid.uuid4().hex[:8]}"
+    iso_url = urlunparse(parsed._replace(path=f"/{iso_db}"))
+    with psycopg.connect(admin_url, autocommit=True) as cn:
+        cn.execute(f'CREATE DATABASE "{iso_db}"')
+    try:
+        mig_dir = os.path.join(ROOT, "migrations")
+        with psycopg.connect(iso_url, autocommit=True) as cn:
+            for fn in sorted(f for f in os.listdir(mig_dir) if f.endswith(".sql")):
+                sql = open(os.path.join(mig_dir, fn), encoding="utf-8").read()
+                cn.execute(sql)
+        yield iso_url
+    finally:
+        close_postgres_pools()
+        with psycopg.connect(admin_url, autocommit=True) as cn:
+            cn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (iso_db,),
+            )
+            cn.execute(f'DROP DATABASE IF EXISTS "{iso_db}"')
+
+
 @pytest.mark.skipif(not PG_URL, reason="ARKANOS_TEST_POSTGRES_URL not configured")
 def test_rw_01_full_enterprise_business_cycle_postgres(monkeypatch):
-    """Complete real-world business cycle across ALL modules on live PostgreSQL 17."""
-    m = _reload_app_for_pg(monkeypatch, PG_URL)
+    """Complete real-world business cycle across ALL modules on live PostgreSQL 16/17."""
+    with _isolated_pg_db(PG_URL) as iso_url:
+        _run_rw_01_body(monkeypatch, iso_url)
+
+
+def _run_rw_01_body(monkeypatch, target_pg_url: str):
+    m = _reload_app_for_pg(monkeypatch, target_pg_url)
     today_iso = datetime.date.today().isoformat()
 
     ceo = TestClient(m.app, base_url="https://testserver")
@@ -326,8 +364,8 @@ def test_rw_01_full_enterprise_business_cycle_postgres(monkeypatch):
     assert ceo.post("/api/audit/checkpoint", headers=HDR).status_code == 200
     assert ceo.get("/api/metrics").status_code == 200
 
-    # 10. Simulated Restart Persistence (cold reload of app against same PG17 DB)
-    m2 = _reload_app_for_pg(monkeypatch, PG_URL)
+    # 10. Simulated Restart Persistence (cold reload of app against same PG DB)
+    m2 = _reload_app_for_pg(monkeypatch, target_pg_url)
     ceo2 = TestClient(m2.app, base_url="https://testserver")
     _login(ceo2, "ceo", "CeoRealWorld#2026!")
     dash2 = ceo2.get("/api/dashboard-data?display=USD").json()
@@ -340,33 +378,34 @@ def test_rw_01_full_enterprise_business_cycle_postgres(monkeypatch):
 @pytest.mark.skipif(not PG_URL, reason="ARKANOS_TEST_POSTGRES_URL not configured")
 def test_rw_02_graceful_db_outage_503_and_recovery(monkeypatch):
     """Verify unreachable PostgreSQL returns clean JSON 503 (never 500 traceback) and recovers."""
-    m = _reload_app_for_pg(monkeypatch, PG_URL)
-    cli = TestClient(m.app, base_url="https://testserver")
-    _login(cli, "ceo", "CeoRealWorld#2026!")
-    assert cli.get("/api/health/ready").status_code == 200
+    with _isolated_pg_db(PG_URL) as iso_url:
+        m = _reload_app_for_pg(monkeypatch, iso_url)
+        cli = TestClient(m.app, base_url="https://testserver")
+        _login(cli, "ceo", "CeoRealWorld#2026!")
+        assert cli.get("/api/health/ready").status_code == 200
 
-    # Point to closed localhost port (fast fail with connect_timeout=1)
-    dead_url = "postgresql://arkanos:arkanos@127.0.0.1:1/arkanos_down?connect_timeout=1"
-    close_postgres_pools()
-    monkeypatch.setenv("DATABASE_URL", dead_url)
-    monkeypatch.setenv("ARKANOS_DATABASE_URL", dead_url)
+        # Point to closed localhost port (fast fail with connect_timeout=1)
+        dead_url = "postgresql://arkanos:arkanos@127.0.0.1:1/arkanos_down?connect_timeout=1"
+        close_postgres_pools()
+        monkeypatch.setenv("DATABASE_URL", dead_url)
+        monkeypatch.setenv("ARKANOS_DATABASE_URL", dead_url)
 
-    assert cli.get("/api/health/live").status_code == 200
-    assert cli.get("/api/health/ready").status_code == 503
-    assert cli.get("/api/health").status_code == 503
+        assert cli.get("/api/health/live").status_code == 200
+        assert cli.get("/api/health/ready").status_code == 503
+        assert cli.get("/api/health").status_code == 503
 
-    r_api = cli.get("/api/dashboard-data")
-    assert r_api.status_code == 503, f"Expected clean 503 during DB outage, got {r_api.status_code}: {r_api.text}"
-    body = r_api.json()
-    assert body.get("error_code") == "DATABASE_UNAVAILABLE"
-    assert "X-Correlation-ID" in r_api.headers
+        r_api = cli.get("/api/dashboard-data")
+        assert r_api.status_code == 503, f"Expected clean 503 during DB outage, got {r_api.status_code}: {r_api.text}"
+        body = r_api.json()
+        assert body.get("error_code") == "DATABASE_UNAVAILABLE"
+        assert "X-Correlation-ID" in r_api.headers
 
-    # Recover back to live PG
-    close_postgres_pools()
-    monkeypatch.setenv("DATABASE_URL", PG_URL)
-    monkeypatch.setenv("ARKANOS_DATABASE_URL", PG_URL)
-    assert cli.get("/api/health/ready").status_code == 200
-    assert cli.get("/api/dashboard-data").status_code == 200
+        # Recover back to live PG
+        close_postgres_pools()
+        monkeypatch.setenv("DATABASE_URL", iso_url)
+        monkeypatch.setenv("ARKANOS_DATABASE_URL", iso_url)
+        assert cli.get("/api/health/ready").status_code == 200
+        assert cli.get("/api/dashboard-data").status_code == 200
 
 
 def test_rw_03_ui_completeness_contract(monkeypatch, tmp_path):

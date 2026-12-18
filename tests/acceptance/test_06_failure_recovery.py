@@ -147,13 +147,37 @@ def test_acc_06_pg16_full_encrypted_backup_destroy_restore_and_post_recovery(tmp
             (str(pid),),
         )
 
-    # 2. Take native pg_dump -Fc inside container -> encrypt via Fernet + SHA-256
+    # 2. Take native pg_dump -Fc -> encrypt via Fernet + SHA-256
+    import shutil
+    from urllib.parse import urlparse, urlunparse
+
+    parsed = urlparse(PG_ACCEPT_URL)
+    target_db = (parsed.path or "/arkanos_accept").lstrip("/")
+    admin_url = urlunparse(parsed._replace(path="/postgres"))
+    pg_env = os.environ.copy()
+    if parsed.password:
+        pg_env["PGPASSWORD"] = parsed.password
+
     key = bm.generate_backup_key()
     raw_dump = tmp_path / "arkanos_accept_dr.dump"
-    dump_proc = subprocess.run(
-        ["docker", "exec", "arkanos-pg16-accept", "pg_dump", "-U", "arkanos_accept", "-d", "arkanos_accept", "-Fc"],
-        capture_output=True, check=True,
-    )
+    if shutil.which("pg_dump") and shutil.which("pg_restore"):
+        dump_proc = subprocess.run(
+            [
+                "pg_dump",
+                "-h", parsed.hostname or "127.0.0.1",
+                "-p", str(parsed.port or 5432),
+                "-U", parsed.username or "postgres",
+                "-d", target_db,
+                "-Fc",
+            ],
+            env=pg_env, capture_output=True, check=True,
+        )
+    else:
+        container = os.getenv("ARKANOS_PG_DOCKER_CONTAINER", "arkanos-pg16-accept")
+        dump_proc = subprocess.run(
+            ["docker", "exec", container, "pg_dump", "-U", parsed.username or "arkanos_accept", "-d", target_db, "-Fc"],
+            capture_output=True, check=True,
+        )
     raw_dump.write_bytes(dump_proc.stdout)
     assert raw_dump.stat().st_size > 1000
 
@@ -165,30 +189,36 @@ def test_acc_06_pg16_full_encrypted_backup_destroy_restore_and_post_recovery(tmp
     db_layer.reset_pg_pool()
 
     # 3. DESTROY database completely (terminate connections, DROP DATABASE, CREATE DATABASE)
-    subprocess.run(
-        ["docker", "exec", "arkanos-pg16-accept", "psql", "-U", "arkanos_accept", "-d", "postgres",
-         "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='arkanos_accept' AND pid <> pg_backend_pid();"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["docker", "exec", "arkanos-pg16-accept", "psql", "-U", "arkanos_accept", "-d", "postgres",
-         "-c", "DROP DATABASE arkanos_accept;"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["docker", "exec", "arkanos-pg16-accept", "psql", "-U", "arkanos_accept", "-d", "postgres",
-         "-c", "CREATE DATABASE arkanos_accept;"],
-        capture_output=True, check=True,
-    )
+    with psycopg.connect(admin_url, autocommit=True) as admin_cn:
+        admin_cn.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+            (target_db,),
+        )
+        admin_cn.execute(f'DROP DATABASE "{target_db}"')
+        admin_cn.execute(f'CREATE DATABASE "{target_db}"')
 
     # 4. Verify SHA-256, decrypt, and pg_restore into clean DB
     assert bm.sha256_file(str(enc_path)) == sha_expected
     dec_bytes = Fernet(key.encode("utf-8")).decrypt(enc_path.read_bytes())
-    rest_proc = subprocess.run(
-        ["docker", "exec", "-i", "arkanos-pg16-accept", "pg_restore", "-U", "arkanos_accept",
-         "-d", "arkanos_accept", "--no-owner", "--no-privileges"],
-        input=dec_bytes, capture_output=True, check=True,
-    )
+    if shutil.which("pg_dump") and shutil.which("pg_restore"):
+        rest_proc = subprocess.run(
+            [
+                "pg_restore",
+                "-h", parsed.hostname or "127.0.0.1",
+                "-p", str(parsed.port or 5432),
+                "-U", parsed.username or "postgres",
+                "-d", target_db,
+                "--no-owner", "--no-privileges",
+            ],
+            input=dec_bytes, env=pg_env, capture_output=True, check=True,
+        )
+    else:
+        container = os.getenv("ARKANOS_PG_DOCKER_CONTAINER", "arkanos-pg16-accept")
+        rest_proc = subprocess.run(
+            ["docker", "exec", "-i", container, "pg_restore", "-U", parsed.username or "arkanos_accept",
+             "-d", target_db, "--no-owner", "--no-privileges"],
+            input=dec_bytes, capture_output=True, check=True,
+        )
     assert rest_proc.returncode == 0
 
     # 5. Independently verify pre-disaster record & GL survived 100% AND post a NEW post-recovery transaction!
