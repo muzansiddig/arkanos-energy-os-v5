@@ -494,4 +494,8 @@ CREATE TABLE IF NOT EXISTS gl_bank_reconciliations (
     reconciled_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+INSERT INTO schema_migrations (version, description, checksum, status)
+VALUES ('001_v5_enterprise', 'Base v5.0 Enterprise PostgreSQL Schema: Operational, Payments, Security, Data Platform & Core GL', 'v5-enterprise-001', 'APPLIED')
+ON CONFLICT (version) DO NOTHING;
+
 COMMIT;

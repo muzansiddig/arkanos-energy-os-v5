@@ -1390,12 +1390,16 @@ def test_18_security_validation_health_and_performance(tmp_path):
         assert bad.post("/api/auth/login", json={"username": "ceo", "password": "wrong"}).status_code == 401
     assert bad.post("/api/auth/login", json={"username": "ceo", "password": "wrong"}).status_code == 429
     m.LOGIN_ATTEMPTS.clear()
+    with m.db() as conn:
+        conn.execute("DELETE FROM login_throttle")
 
     # 3. Session TTL expiry returns 401
     ceo = _client(m, "ceo", "CeoPass12345")
     assert ceo.get("/api/auth/me").status_code == 200
     for sess in m.SESSIONS.values():
         sess["exp"] = _time.time() - 10
+    with m.db() as conn:
+        conn.execute("UPDATE user_sessions SET expires_at = ?", (_time.time() - 10,))
     assert ceo.get("/api/auth/me").status_code == 401
 
     # Fresh login for remaining checks

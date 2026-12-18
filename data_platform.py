@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 
+from db_layer import db_bool, is_pg_conn
 from security_engine import sanitize_untrusted_text, validate_outbound_url
 
 SUPPORTED_CURRENCIES = {"USD", "SAR", "AED", "SDG"}
@@ -126,6 +127,12 @@ EVENT_BUS = LiveEventBus()
 def ensure_data_platform_schema(conn):
     c = conn.cursor()
 
+    if not is_pg_conn(conn):
+        _ensure_sqlite_data_platform_ddl(c)
+    _seed_data_platform_defaults(c)
+
+
+def _ensure_sqlite_data_platform_ddl(c):
     # Add fx_snapshot_id column to payments if missing
     pcols = {r[1] for r in c.execute("PRAGMA table_info(payments)").fetchall()}
     if "fx_snapshot_id" not in pcols:
@@ -282,6 +289,8 @@ def ensure_data_platform_schema(conn):
         created_at TEXT NOT NULL
     )""")
 
+
+def _seed_data_platform_defaults(c):
     # Seed baseline immutable fx_snapshots for initial fx_rates if empty
     if not c.execute("SELECT 1 FROM fx_snapshots LIMIT 1").fetchone():
         ts = _now_s()
@@ -665,7 +674,7 @@ def reconcile_metric(conn, metric_key: str) -> Optional[dict]:
             spread_pct, requires_manual_review, alternatives_json, reason, decided_at)
            VALUES (?, ?, ?, ?, 'PRIORITY_VERIFICATION_THEN_RELIABILITY', ?, ?, ?, ?, ?)""",
         (metric_key, winner["id"], winner["source_id"], winner["numeric_value"],
-         spread_pct, 1 if needs_review else 0, json.dumps(alts, ensure_ascii=False), reason, _now_s()),
+         spread_pct, db_bool(conn, needs_review), json.dumps(alts, ensure_ascii=False), reason, _now_s()),
     )
     return {
         "decision_id": c.lastrowid,

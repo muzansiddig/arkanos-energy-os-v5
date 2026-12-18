@@ -1,8 +1,9 @@
-name: ARKANOS ENERGY OS v5.0 Enterprise CI
+name: ARKANOS ENERGY OS v5.0 Enterprise CI/CD
 
 on:
   push:
     branches: [main, release/*]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -18,24 +19,31 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pip-audit
-      - name: Syntax check all Python modules
+      - name: Syntax & ASGI build verification
         run: |
-          python -m py_compile arkanos_energy_os_v4_3.py arkanos_energy_os_v5_0.py ui_frontend.py \
+          python -m py_compile arkanos_energy_os_v4_3.py arkanos_energy_os_v5_0.py main.py ui_frontend.py \
             migrate_v4_3_to_v5_0.py db_layer.py backup_manager.py \
             security_engine.py data_platform.py accounting_gl.py connectors.py \
-            migrations/migration_runner.py test_arkanos_v5_0.py test_arkanos_enterprise.py test_operational_excellence.py
+            sqlite_to_postgres_migrator.py migrations/migration_runner.py \
+            test_arkanos_v5_0.py test_arkanos_enterprise.py test_operational_excellence.py \
+            tests/acceptance/test_12_production_readiness_audit.py
+          python -c "import main; assert main.app.title == 'ARKANOS ENERGY OS'"
       - name: Run v4.3 preservation regression suite
         run: python test_arkanos_v4_3.py
-      - name: Run v5.0, Enterprise and Operational Excellence test suites (SQLite)
+      - name: Run v5.0, Enterprise & Operational Excellence suites (SQLite)
         run: python -m pytest -v test_arkanos_v5_0.py test_arkanos_enterprise.py test_operational_excellence.py
       - name: Dependency vulnerability scan (pip-audit)
         run: pip-audit -r requirements.txt
 
-  postgres-migration-and-dr-drill:
+  postgres-migration-acceptance-and-dr:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_version: ["16", "17"]
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:${{ matrix.pg_version }}-alpine
         env:
           POSTGRES_DB: arkanos_ci
           POSTGRES_USER: arkanos_ci
@@ -55,21 +63,24 @@ jobs:
       - name: Install PostgreSQL client & Python dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y postgresql-client
-          python -m pip install -r requirements.txt "psycopg[binary]==3.2.3"
-      - name: Apply PostgreSQL 16 schema migrations (001 + 002 + 003 + 004) and run P0 & Master Acceptance suites
+          python -m pip install -r requirements.txt "psycopg[binary,pool]>=3.2"
+      - name: Apply migrations 001..004 (plus idempotent re-run) & run full PG${{ matrix.pg_version }} acceptance suite
         env:
           PGPASSWORD: ci_strong_password_123
           ARKANOS_TEST_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
           ARKANOS_ACCEPT_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
           ARKANOS_FE_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
           ARKANOS_MASTER_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
+          ARKANOS_PRD_PG_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
         run: |
-          psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/001_v5_enterprise_postgres.sql
-          psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/002_v5_p0_financial_integrity_postgres.sql
-          psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/003_v5_financial_engine_hardening_postgres.sql
-          psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/004_v5_master_hardening_postgres.sql
+          for pass in 1 2; do
+            psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/001_v5_enterprise_postgres.sql
+            psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/002_v5_p0_financial_integrity_postgres.sql
+            psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/003_v5_financial_engine_hardening_postgres.sql
+            psql -h 127.0.0.1 -U arkanos_ci -d arkanos_ci -v ON_ERROR_STOP=1 -f migrations/004_v5_master_hardening_postgres.sql
+          done
           python -m pytest -v test_financial_integrity_p0.py tests/acceptance/
-      - name: Execute encrypted pg_dump / drop / pg_restore DR drill
+      - name: Execute encrypted pg_dump / pg_restore DR drill on PG${{ matrix.pg_version }}
         env:
           ARKANOS_DATABASE_URL: postgresql://arkanos_ci:ci_strong_password_123@127.0.0.1:5432/arkanos_ci
           PGPASSWORD: ci_strong_password_123
@@ -80,8 +91,8 @@ jobs:
           import backup_manager as bm
           os.environ['ARKANOS_BACKUP_KEY'] = Fernet.generate_key().decode()
           with tempfile.TemporaryDirectory() as td:
-              manifest = bm.create_postgres_backup(os.environ['ARKANOS_DATABASE_URL'], td, label='ci_drill')
-              print('Backup created:', manifest['sha256'], manifest['bytes'])
-              bm.restore_postgres_backup(manifest['artifact_path'], os.environ['ARKANOS_DATABASE_URL'], manifest['manifest_path'])
+              manifest = bm.create_postgres_backup(os.environ['ARKANOS_DATABASE_URL'], td)
+              print('Backup created:', manifest['sha256'], manifest['size_bytes'])
+              bm.restore_postgres_backup(manifest['file'], os.environ['ARKANOS_DATABASE_URL'])
               print('PostgreSQL restore verified!')
           "

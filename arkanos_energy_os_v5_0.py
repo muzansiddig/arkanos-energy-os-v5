@@ -38,6 +38,7 @@ from typing import Literal, Optional, Union
 import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -85,13 +86,24 @@ from data_platform import (
     record_fx_snapshot,
     run_ai_intelligence_query,
 )
-from db_layer import db_backend_info, is_pg_conn, is_postgres_url, lock_row_for_update, open_connection, run_with_deadlock_retry
+from db_layer import (
+    db_backend_info,
+    db_bool,
+    is_integrity_error,
+    is_pg_conn,
+    is_postgres_url,
+    lock_row_for_update,
+    open_connection,
+    run_with_deadlock_retry,
+)
 from migrate_v4_3_to_v5_0 import SCHEMA_VERSION, migrate_connection
 from security_engine import (
+    _utc_ts_str,
     check_db_rate_limit,
     check_webhook_replay,
     clear_failed_attempts,
     create_audit_checkpoint,
+    create_signed_session_token,
     enforce_permission,
     ensure_security_schema,
     evaluate_fx_swing_anomaly,
@@ -107,14 +119,25 @@ from security_engine import (
     validate_outbound_url,
     validate_production_config,
     verify_external_checkpoints,
+    verify_signed_session_token,
     verify_totp,
 )
 
 APP_TITLE = "ARKANOS ENERGY OS"
 APP_SUBTITLE = "A Subsidiary of ARKANOS HOLDING"
 APP_VERSION = "5.0-ENTERPRISE"
+APP_RELEASE = (
+    os.getenv("ARKANOS_RELEASE", "").strip()
+    or os.getenv("VERCEL_GIT_COMMIT_SHA", "").strip()[:8]
+    or "local"
+)
 
 _IS_VERCEL = os.getenv("VERCEL", "") == "1"
+READ_ONLY_FREEZE = os.getenv("ARKANOS_READ_ONLY_FREEZE", "0").strip() == "1"
+LOG_FORMAT = os.getenv(
+    "ARKANOS_LOG_FORMAT",
+    "json" if os.getenv("ARKANOS_ENV", "").strip().lower() == "production" else "text",
+).strip().lower()
 DB_PATH = os.getenv("ARKANOS_DB", "/tmp/arkanos_energy_v5.db" if _IS_VERCEL else "arkanos_energy_v4.db")
 BACKUP_DIR = os.getenv("ARKANOS_BACKUP_DIR", "/tmp/arkanos_backups" if _IS_VERCEL else "backups")
 NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
@@ -194,13 +217,16 @@ def now_utc_iso() -> str:
 PBKDF2_ITERS = 600_000
 LEGACY_ITERS = 120_000
 SESSION_TTL = int(os.getenv("ARKANOS_SESSION_TTL", str(8 * 3600)))
-COOKIE_SECURE = os.getenv("ARKANOS_COOKIE_SECURE", "0") == "1"
+SESSION_MAX_LIFETIME = int(os.getenv("ARKANOS_SESSION_MAX_LIFETIME", str(24 * 3600)))
+_DEFAULT_COOKIE_SECURE = "1" if (_IS_VERCEL or os.getenv("ARKANOS_ENV", "").strip().lower() == "production") else "0"
+COOKIE_SECURE = os.getenv("ARKANOS_COOKIE_SECURE", _DEFAULT_COOKIE_SECURE) == "1"
 WEBHOOK_SECRET = os.getenv("ARKANOS_WEBHOOK_SECRET", "")
 RESET_SEED_PASSWORDS = os.getenv("ARKANOS_RESET_PASSWORDS", "0") == "1"
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_WINDOW_SEC = 300
 
 SESSIONS: dict[str, dict] = {}
+REVOKED_SESSION_JTIS: set[str] = set()
 LOGIN_ATTEMPTS: dict[str, list[float]] = {}
 METRICS_LATENCIES: dict[str, list[float]] = {}
 METRICS_ERRORS: dict[str, int] = {}
@@ -212,6 +238,22 @@ METRICS_COUNTERS: dict[str, int] = {
     "server_5xx_errors": 0,
 }
 app = FastAPI(title=APP_TITLE, version=APP_VERSION)
+
+# Strict allowlist CORS (disabled/same-origin by default; wildcard '*' rejected when credentials enabled)
+_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("ARKANOS_ALLOWED_ORIGINS", "").split(",")
+    if o.strip() and o.strip() != "*"
+]
+if _ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_ALLOWED_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-Requested-With", "Idempotency-Key", "X-Correlation-ID"],
+        expose_headers=["X-Correlation-ID", "X-Idempotent-Replay", "X-Arkanos-Read-Only"],
+    )
 
 
 @app.exception_handler(Exception)
@@ -311,9 +353,14 @@ def mask_account_ref(ref: Optional[str]) -> str:
 
 
 def _audit_hash(
-    prev: str, actor: str, action: str, entity: str, entity_id: str, details_json: str, created_at: str
+    prev: str, actor: str, action: str, entity: str, entity_id: str, details_json, created_at
 ) -> str:
-    payload = "|".join([prev or "", actor, action, entity, str(entity_id), details_json, created_at])
+    if isinstance(details_json, (dict, list)):
+        det_str = json.dumps(details_json, ensure_ascii=False, sort_keys=True)
+    else:
+        det_str = str(details_json)
+    created_str = _utc_ts_str(created_at) if isinstance(created_at, datetime) else str(created_at)
+    payload = "|".join([prev or "", actor, action, entity, str(entity_id), det_str, created_str])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -321,10 +368,14 @@ def log_audit(conn: sqlite3.Connection, actor: str, action: str, entity: str, en
     """سجل تدقيق متسلسل: كل سطر يحمل بصمة SHA-256 للسطر السابق."""
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
-    details_json = json.dumps(details, ensure_ascii=False)
-    created = now_s()
+    if is_pg_conn(conn):
+        details_json = json.dumps(details, ensure_ascii=False, sort_keys=True)
+        created = _utc_ts_str()
+    else:
+        details_json = json.dumps(details, ensure_ascii=False)
+        created = now_s()
     last = conn.execute("SELECT row_hash FROM audit_logs WHERE row_hash IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
-    prev = last[0] if last else ""
+    prev = last["row_hash"] if last else ""
     h = _audit_hash(prev, actor, action, entity, str(entity_id), details_json, created)
     conn.execute(
         "INSERT INTO audit_logs (actor, action, entity, entity_id, details_json, created_at, prev_hash, row_hash) "
@@ -428,80 +479,119 @@ def _save_idempotency(
     )
 
 
+def _seed_pg_defaults(conn):
+    """Verify PostgreSQL schema migrations are applied and seed idempotent reference/account/user defaults."""
+    required = ("users", "user_sessions", "payment_accounts", "payments", "gl_accounts", "gl_journal_entries", "fx_rates")
+    rows = conn.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+    ).fetchall()
+    existing = {r["table_name"] for r in rows}
+    missing = [t for t in required if t not in existing]
+    if missing:
+        raise RuntimeError(
+            f"PostgreSQL database is missing required migrated tables ({', '.join(missing)}). "
+            "Apply migrations/001..004_v5_*_postgres.sql before starting the application."
+        )
+    ts = _utc_ts_str()
+    for cur, rate in (("USD", "1.000000"), ("SAR", "3.750000"), ("AED", "3.672500")):
+        conn.execute(
+            "INSERT INTO fx_rates (currency, per_usd, updated_at, updated_by) VALUES (?, ?, ?, 'system') ON CONFLICT (currency) DO NOTHING",
+            (cur, rate, ts),
+        )
+    if not conn.execute("SELECT 1 FROM payment_accounts LIMIT 1").fetchone():
+        for name, cur, code in (
+            ("خزينة نقدية USD", "USD", "DEFAULT_CASH_USD"),
+            ("خزينة نقدية SAR", "SAR", "DEFAULT_CASH_SAR"),
+            ("خزينة نقدية AED", "AED", "DEFAULT_CASH_AED"),
+            ("خزينة نقدية SDG", "SDG", "DEFAULT_CASH_SDG"),
+        ):
+            conn.execute(
+                """INSERT INTO payment_accounts (name, type, currency, bank_name, account_ref, is_active, system_code, created_at)
+                   VALUES (?, 'CASH', ?, '', '', 1, ?, ?) ON CONFLICT (system_code) DO NOTHING""",
+                (name, cur, code, ts),
+            )
+    ensure_security_schema(conn)
+    ensure_data_platform_schema(conn)
+    ensure_gl_schema(conn)
+
+
 def init_db():
     with db() as conn:
-        try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-        except sqlite3.OperationalError:
-            pass
         c = conn.cursor()
-        c.execute("""CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS suppliers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, country TEXT NOT NULL,
-            supply_mode TEXT NOT NULL, chain_hops INTEGER NOT NULL DEFAULT 1,
-            pop_verified INTEGER NOT NULL DEFAULT 0, contact_info TEXT, created_at TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS deals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER, deal_type TEXT NOT NULL,
-            client_name TEXT NOT NULL, client_phone TEXT, product TEXT NOT NULL, volume REAL NOT NULL,
-            unit_price REAL NOT NULL, commission_or_margin REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'USD',
-            delivery_location TEXT NOT NULL, payment_method TEXT NOT NULL,
-            docs_stage TEXT NOT NULL DEFAULT 'LOI_PENDING', settlement_status TEXT NOT NULL DEFAULT 'PENDING',
-            paid_amount REAL NOT NULL DEFAULT 0.0, is_qualified INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'NEW', created_at TEXT NOT NULL, due_date TEXT,
-            FOREIGN KEY (supplier_id) REFERENCES suppliers(id) ON DELETE SET NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS trucks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, plate_number TEXT UNIQUE NOT NULL,
-            truck_type TEXT NOT NULL DEFAULT 'TANKER', operating_hours REAL NOT NULL DEFAULT 0,
-            last_service_hours REAL NOT NULL DEFAULT 0, service_interval_hours REAL NOT NULL DEFAULT 200,
-            created_at TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS trips (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, truck_plate TEXT NOT NULL, driver_name TEXT NOT NULL,
-            route TEXT NOT NULL, loaded_liters REAL NOT NULL, delivered_liters REAL,
-            loss_liters REAL NOT NULL DEFAULT 0, loss_pct REAL NOT NULL DEFAULT 0,
-            hours_used REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'USD',
-            freight_revenue REAL NOT NULL, fuel_cost REAL NOT NULL DEFAULT 0,
-            driver_allowance REAL NOT NULL DEFAULT 0, maintenance_reserve REAL NOT NULL DEFAULT 0,
-            net_profit REAL NOT NULL, payment_collected REAL NOT NULL DEFAULT 0,
-            trip_status TEXT NOT NULL DEFAULT 'IN_TRANSIT', created_at TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS maintenance_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, truck_plate TEXT NOT NULL, service_type TEXT NOT NULL,
-            cost REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'USD',
-            hours_at_service REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS holding_transfers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, division_name TEXT NOT NULL DEFAULT 'ARKANOS ENERGY',
-            amount REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'USD', allocation_target TEXT NOT NULL,
-            notes TEXT, created_at TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS whatsapp_leads (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, intent TEXT NOT NULL,
-            message_body TEXT NOT NULL, auto_reply TEXT NOT NULL, created_at TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL,
-            entity TEXT NOT NULL, entity_id TEXT NOT NULL, details_json TEXT NOT NULL,
-            created_at TEXT NOT NULL, prev_hash TEXT, row_hash TEXT)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS fx_rates (
-            currency TEXT PRIMARY KEY, per_usd REAL NOT NULL,
-            updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)""")
+        if is_pg_conn(conn):
+            _seed_pg_defaults(conn)
+        else:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL;")
+            except sqlite3.OperationalError:
+                pass
+            c.execute("""CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS suppliers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, country TEXT NOT NULL,
+                supply_mode TEXT NOT NULL, chain_hops INTEGER NOT NULL DEFAULT 1,
+                pop_verified INTEGER NOT NULL DEFAULT 0, contact_info TEXT, created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS deals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER, deal_type TEXT NOT NULL,
+                client_name TEXT NOT NULL, client_phone TEXT, product TEXT NOT NULL, volume REAL NOT NULL,
+                unit_price REAL NOT NULL, commission_or_margin REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'USD',
+                delivery_location TEXT NOT NULL, payment_method TEXT NOT NULL,
+                docs_stage TEXT NOT NULL DEFAULT 'LOI_PENDING', settlement_status TEXT NOT NULL DEFAULT 'PENDING',
+                paid_amount REAL NOT NULL DEFAULT 0.0, is_qualified INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'NEW', created_at TEXT NOT NULL, due_date TEXT,
+                FOREIGN KEY (supplier_id) REFERENCES suppliers(id) ON DELETE SET NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS trucks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, plate_number TEXT UNIQUE NOT NULL,
+                truck_type TEXT NOT NULL DEFAULT 'TANKER', operating_hours REAL NOT NULL DEFAULT 0,
+                last_service_hours REAL NOT NULL DEFAULT 0, service_interval_hours REAL NOT NULL DEFAULT 200,
+                created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS trips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, truck_plate TEXT NOT NULL, driver_name TEXT NOT NULL,
+                route TEXT NOT NULL, loaded_liters REAL NOT NULL, delivered_liters REAL,
+                loss_liters REAL NOT NULL DEFAULT 0, loss_pct REAL NOT NULL DEFAULT 0,
+                hours_used REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'USD',
+                freight_revenue REAL NOT NULL, fuel_cost REAL NOT NULL DEFAULT 0,
+                driver_allowance REAL NOT NULL DEFAULT 0, maintenance_reserve REAL NOT NULL DEFAULT 0,
+                net_profit REAL NOT NULL, payment_collected REAL NOT NULL DEFAULT 0,
+                trip_status TEXT NOT NULL DEFAULT 'IN_TRANSIT', created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS maintenance_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, truck_plate TEXT NOT NULL, service_type TEXT NOT NULL,
+                cost REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'USD',
+                hours_at_service REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS holding_transfers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, division_name TEXT NOT NULL DEFAULT 'ARKANOS ENERGY',
+                amount REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'USD', allocation_target TEXT NOT NULL,
+                notes TEXT, created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS whatsapp_leads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, intent TEXT NOT NULL,
+                message_body TEXT NOT NULL, auto_reply TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL,
+                entity TEXT NOT NULL, entity_id TEXT NOT NULL, details_json TEXT NOT NULL,
+                created_at TEXT NOT NULL, prev_hash TEXT, row_hash TEXT)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS fx_rates (
+                currency TEXT PRIMARY KEY, per_usd REAL NOT NULL,
+                updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)""")
 
-        # Run idempotent v5.0 core, enterprise security, data platform & double-entry GL schema upgrades
-        migrate_connection(conn)
-        ensure_security_schema(conn)
-        ensure_data_platform_schema(conn)
-        ensure_gl_schema(conn)
-        c.execute("""CREATE TABLE IF NOT EXISTS payment_state_transitions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            payment_id INTEGER NOT NULL,
-            previous_state TEXT,
-            new_state TEXT NOT NULL CHECK(new_state IN ('PENDING', 'CONFIRMED', 'REJECTED', 'REVERSED')),
-            actor TEXT NOT NULL,
-            reason TEXT NOT NULL DEFAULT '',
-            transitioned_at_utc TEXT NOT NULL,
-            business_tz TEXT NOT NULL DEFAULT 'Africa/Khartoum',
-            correlation_id TEXT NOT NULL DEFAULT '',
-            FOREIGN KEY (payment_id) REFERENCES payments(id) ON DELETE RESTRICT
-        )""")
-        c.execute("CREATE INDEX IF NOT EXISTS ix_payment_transitions_pid ON payment_state_transitions(payment_id, id)")
+            # Run idempotent v5.0 core, enterprise security, data platform & double-entry GL schema upgrades
+            migrate_connection(conn)
+            ensure_security_schema(conn)
+            ensure_data_platform_schema(conn)
+            ensure_gl_schema(conn)
+            c.execute("""CREATE TABLE IF NOT EXISTS payment_state_transitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payment_id INTEGER NOT NULL,
+                previous_state TEXT,
+                new_state TEXT NOT NULL CHECK(new_state IN ('PENDING', 'CONFIRMED', 'REJECTED', 'REVERSED')),
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                transitioned_at_utc TEXT NOT NULL,
+                business_tz TEXT NOT NULL DEFAULT 'Africa/Khartoum',
+                correlation_id TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (payment_id) REFERENCES payments(id) ON DELETE RESTRICT
+            )""")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_payment_transitions_pid ON payment_state_transitions(payment_id, id)")
 
         seeds = [
             (os.getenv("ARKANOS_CEO_USER", "ceo"), "ARKANOS_CEO_PASS", "holding_ceo"),
@@ -509,12 +599,13 @@ def init_db():
             (os.getenv("ARKANOS_OPS_USER", "dispatcher"), "ARKANOS_OPS_PASS", "dispatcher"),
             (os.getenv("ARKANOS_ACC_USER", "accountant"), "ARKANOS_ACC_PASS", "accountant"),
         ]
+        seed_ts = _utc_ts_str() if is_pg_conn(conn) else now_m()
         for uname, env_name, role in seeds:
             exists = c.execute("SELECT id FROM users WHERE username = ?", (uname,)).fetchone()
             if not exists:
                 c.execute(
                     "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
-                    (uname, hash_pw(_seed_password(env_name, uname)), role, now_m()),
+                    (uname, hash_pw(_seed_password(env_name, uname)), role, seed_ts),
                 )
             elif RESET_SEED_PASSWORDS and os.getenv(env_name):
                 c.execute("UPDATE users SET password_hash = ? WHERE username = ?", (hash_pw(os.environ[env_name]), uname))
@@ -525,83 +616,80 @@ def init_db():
 init_db()
 
 
-def _serverless_session_key() -> bytes:
-    raw = (
-        os.getenv("ARKANOS_SESSION_SECRET", "").strip()
-        or os.getenv("ARKANOS_AUDIT_SIGNING_KEY", "").strip()
-        or os.getenv("ARKANOS_CEO_PASS", "").strip()
-        or "arkanos-vercel-ephemeral-session-key"
-    )
-    return hashlib.sha256(f"arkanos-sess-v5:{raw}".encode("utf-8")).digest()
-
-
-def _sign_serverless_token(uid: int, username: str, role: str, exp: float) -> str:
-    payload = f"{uid}|{username}|{role}|{int(exp)}|{secrets.token_hex(8)}"
-    sig = hmac.new(_serverless_session_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return f"v5s.{payload}.{sig}"
-
-
-def _verify_serverless_token(token: str) -> Optional[dict]:
-    if not token.startswith("v5s."):
-        return None
-    parts = token.split(".", 2)
-    if len(parts) != 3:
-        return None
-    _, payload, sig = parts
-    expected = hmac.new(_serverless_session_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    if not hmac.compare_digest(sig, expected):
-        return None
-    fields = payload.split("|")
-    if len(fields) != 5:
-        return None
-    try:
-        uid, uname, role, exp_i = int(fields[0]), fields[1], fields[2], int(fields[3])
-    except ValueError:
-        return None
-    if exp_i < time.time():
-        return None
-    return {"id": uid, "username": uname, "role": role, "exp": float(exp_i)}
-
-
-def get_current_user(request: Request, authorization: Optional[str] = Header(default=None)) -> dict:
+def _extract_request_token(request: Request, authorization: Optional[str] = None) -> Optional[str]:
     token = request.cookies.get("arkanos_energy_session")
     if not token and authorization and authorization.lower().startswith("bearer "):
         token = authorization.split(" ", 1)[1].strip()
+    return token or None
+
+
+def _allow_ephemeral_vercel_stateless_preview() -> bool:
+    """
+    Stateless HMAC fallback is STRICTLY forbidden in production (`ARKANOS_ENV=production` or `VERCEL_ENV=production`)
+    and whenever PostgreSQL is active. Allowed ONLY in non-production Vercel preview with explicit ARKANOS_SESSION_SECRET.
+    """
+    env_mode = os.getenv("ARKANOS_ENV", "development").strip().lower()
+    vercel_env = os.getenv("VERCEL_ENV", "").strip().lower()
+    return (
+        _IS_VERCEL
+        and not is_postgres_url()
+        and env_mode != "production"
+        and vercel_env != "production"
+        and bool(os.getenv("ARKANOS_SESSION_SECRET", "").strip())
+    )
+
+
+def _set_session_cookie(response: Response, token: str, max_age: int):
+    response.set_cookie(
+        "arkanos_energy_session",
+        token,
+        path="/",
+        httponly=True,
+        samesite="strict",
+        secure=COOKIE_SECURE,
+        max_age=max_age,
+    )
+
+
+def get_current_user(request: Request, authorization: Optional[str] = Header(default=None)) -> dict:
+    token = _extract_request_token(request, authorization)
     if not token:
         raise HTTPException(status_code=401, detail="يرجى تسجيل الدخول أولاً")
-    sess = SESSIONS.get(token)
-    if sess is not None:
-        if sess["exp"] < time.time():
-            SESSIONS.pop(token, None)
-            with db() as conn:
-                revoke_session(conn, token)
-            raise HTTPException(status_code=401, detail="انتهت الجلسة")
-        # Verify user has not been deactivated or role-revoked in DB
-        with db() as conn:
-            urow = conn.execute("SELECT role, is_active FROM users WHERE id = ?", (sess["id"],)).fetchone()
-        if not urow or urow["is_active"] == 0:
-            SESSIONS.pop(token, None)
-            raise HTTPException(status_code=401, detail="تم إيقاف الحساب")
-        sess["role"] = urow["role"]
-        return {"id": sess["id"], "username": sess["username"], "role": urow["role"]}
 
-    # Fallback to persistent DB-backed session (survives restarts & multi-worker)
+    # 1. If cryptographically signed v2 token, verify full 256-bit HMAC-SHA256, exp, max_exp & revocation FIRST
+    signed_claims: Optional[dict] = None
+    if token.startswith("v5s."):
+        signed_claims = verify_signed_session_token(token)
+        if signed_claims is None:
+            SESSIONS.pop(token, None)
+            raise HTTPException(status_code=401, detail="جلسة غير صالحة أو منتهية الصلاحية")
+        if signed_claims["jti"] in REVOKED_SESSION_JTIS:
+            SESSIONS.pop(token, None)
+            raise HTTPException(status_code=401, detail="تم إنهاء الجلسة")
+
+    # 2. Authoritative server-side persistent session lookup (`user_sessions` in PostgreSQL or SQLite).
+    #    Guarantees immediate logout, password-change, role-change & user-deactivation revocation across ALL instances!
     with db() as conn:
         db_sess = load_session(conn, token)
     if db_sess:
+        if signed_claims is not None and db_sess["id"] != signed_claims["id"]:
+            raise HTTPException(status_code=401, detail="تعارض هوية الجلسة")
         SESSIONS[token] = db_sess
         return {"id": db_sess["id"], "username": db_sess["username"], "role": db_sess["role"]}
 
-    # Stateless HMAC session continuity ONLY for ephemeral Vercel serverless mode without shared Postgres
-    if _IS_VERCEL and not is_postgres_url():
-        sl_sess = _verify_serverless_token(token)
-        if sl_sess is not None:
-            with db() as conn:
-                urow = conn.execute("SELECT id, username, role, is_active FROM users WHERE username = ?", (sl_sess["username"],)).fetchone()
-            if urow and urow["is_active"] == 1:
-                resolved = {"id": urow["id"], "username": urow["username"], "role": urow["role"], "exp": sl_sess["exp"]}
-                SESSIONS[token] = resolved
-                return {"id": resolved["id"], "username": resolved["username"], "role": resolved["role"]}
+    # 3. Non-production Vercel preview ONLY (strictly disabled in production & whenever PostgreSQL is active)
+    if signed_claims is not None and _allow_ephemeral_vercel_stateless_preview():
+        with db() as conn:
+            urow = conn.execute(
+                "SELECT id, username, role, is_active FROM users WHERE username = ?",
+                (signed_claims["username"],),
+            ).fetchone()
+        if urow and bool(urow["is_active"]):
+            resolved = {"id": int(urow["id"]), "username": urow["username"], "role": urow["role"], "exp": signed_claims["exp"]}
+            SESSIONS[token] = resolved
+            return {"id": resolved["id"], "username": resolved["username"], "role": resolved["role"]}
+
+    SESSIONS.pop(token, None)
     raise HTTPException(status_code=401, detail="يرجى تسجيل الدخول أولاً")
 
 
@@ -626,10 +714,9 @@ def _check_rate_limit(key: str):
     LOGIN_ATTEMPTS[key] = attempts
     if len(attempts) >= MAX_LOGIN_ATTEMPTS:
         raise HTTPException(status_code=429, detail="محاولات كثيرة، حاول بعد بضع دقائق")
-    if attempts:
-        # Also verify persistent throttle when active
-        with db() as conn:
-            check_db_rate_limit(conn, key, MAX_LOGIN_ATTEMPTS, LOGIN_WINDOW_SEC)
+    # ALWAYS check persistent shared DB throttle so multi-instance attackers cannot bypass brute-force protection
+    with db() as conn:
+        check_db_rate_limit(conn, key, MAX_LOGIN_ATTEMPTS, LOGIN_WINDOW_SEC)
 
 
 # ==========================================
@@ -814,7 +901,7 @@ def load_rates_meta(conn) -> dict[str, dict]:
     return {
         r["currency"]: {
             "per_usd": str(q6(r["per_usd"])),
-            "updated_at": r["updated_at"],
+            "updated_at": _utc_ts_str(r["updated_at"]) if isinstance(r["updated_at"], datetime) else r["updated_at"],
             "updated_by": r["updated_by"],
         }
         for r in conn.execute("SELECT currency, per_usd, updated_at, updated_by FROM fx_rates").fetchall()
@@ -862,6 +949,9 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+_FREEZE_ALLOWLIST = frozenset({"/api/auth/login", "/api/auth/logout", "/api/auth/refresh"})
+
+
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     global METRICS_TOTAL_REQUESTS
@@ -875,6 +965,21 @@ async def security_middleware(request: Request, call_next):
                 content={"detail": "طلب غير مصرح (CSRF)"},
                 headers={"X-Correlation-ID": corr_id},
             )
+    if (
+        (READ_ONLY_FREEZE or os.getenv("ARKANOS_READ_ONLY_FREEZE", "0").strip() == "1")
+        and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and request.url.path not in _FREEZE_ALLOWLIST
+    ):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "النظام في وضع القراءة فقط للصيانة وترحيل قاعدة البيانات — تم إيقاف الإدخال مؤقتاً",
+                "error_code": "READ_ONLY_MAINTENANCE_FREEZE",
+                "read_only": True,
+                "correlation_id": corr_id,
+            },
+            headers={"X-Correlation-ID": corr_id, "X-Arkanos-Read-Only": "true"},
+        )
     resp = await call_next(request)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     route_key = f"{request.method} {request.url.path}"
@@ -893,6 +998,22 @@ async def security_middleware(request: Request, call_next):
             METRICS_COUNTERS["idempotency_conflicts"] += 1
         elif resp.status_code >= 500:
             METRICS_COUNTERS["server_5xx_errors"] += 1
+    if LOG_FORMAT == "json":
+        logger.info(
+            json.dumps(
+                {
+                    "event": "http_request",
+                    "ts_utc": now_utc_iso(),
+                    "release": APP_RELEASE,
+                    "correlation_id": corr_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": resp.status_code,
+                    "latency_ms": round(elapsed_ms, 2),
+                },
+                separators=(",", ":"),
+            )
+        )
     resp.headers["X-Correlation-ID"] = corr_id
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -935,11 +1056,22 @@ def health_check():
     except Exception:
         logger.exception("Health check DB error")
         raise HTTPException(status_code=503, detail="Database unavailable")
+    info = db_backend_info(DB_PATH)
+    session_mode = (
+        "postgresql_hmac_backed"
+        if info["engine"] == "postgresql"
+        else ("ephemeral_preview" if _IS_VERCEL else "sqlite_hmac_backed")
+    )
     return {
         "status": "ok",
         "service": APP_TITLE,
         "version": APP_VERSION,
+        "release": APP_RELEASE,
         "db": db_state,
+        "storage_mode": info["storage_mode"],
+        "durable_multi_instance": info["durable_multi_instance"],
+        "session_mode": session_mode,
+        "read_only_freeze": READ_ONLY_FREEZE or (os.getenv("ARKANOS_READ_ONLY_FREEZE", "0").strip() == "1"),
     }
 
 
@@ -951,7 +1083,7 @@ def login(req: LoginIn, request: Request, response: Response):
     _check_rate_limit(key)
     with db() as conn:
         row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
-    if not row or row["is_active"] == 0 or not verify_pw(req.password, row["password_hash"]):
+    if not row or (not row["is_active"]) or not verify_pw(req.password, row["password_hash"]):
         LOGIN_ATTEMPTS.setdefault(key, []).append(time.time())
         with db() as conn:
             record_failed_attempt(conn, key)
@@ -963,32 +1095,87 @@ def login(req: LoginIn, request: Request, response: Response):
                 log_audit(conn, uname[:64], "LOGIN_MFA_FAILED", "user", row["id"], {"ip": ip})
             raise HTTPException(status_code=401, detail="رمز التحقق الثنائي (MFA/TOTP) مطلوب أو غير صحيح")
     LOGIN_ATTEMPTS.pop(key, None)
-    exp = time.time() + SESSION_TTL
-    token = (
-        _sign_serverless_token(row["id"], row["username"], row["role"], exp)
-        if (_IS_VERCEL and not is_postgres_url())
-        else secrets.token_urlsafe(32)
+    # Mitigate session fixation: if a prior session cookie existed, revoke it before issuing fresh token
+    prior_tok = _extract_request_token(request)
+    token, claims = create_signed_session_token(
+        int(row["id"]),
+        row["username"],
+        row["role"],
+        SESSION_TTL,
+        max_lifetime_sec=SESSION_MAX_LIFETIME,
     )
-    SESSIONS[token] = {"id": row["id"], "username": row["username"], "role": row["role"], "exp": exp}
+    exp = float(claims["exp"])
+    SESSIONS[token] = {"id": int(row["id"]), "username": row["username"], "role": row["role"], "exp": exp}
     with db() as conn:
+        if prior_tok:
+            SESSIONS.pop(prior_tok, None)
+            revoke_session(conn, prior_tok)
         clear_failed_attempts(conn, key)
-        save_session(conn, token, row["id"], row["username"], row["role"], ip, exp)
+        save_session(conn, token, int(row["id"]), row["username"], row["role"], ip, exp)
         log_audit(conn, row["username"], "LOGIN_SUCCESS", "user", row["id"], {"ip": ip, "mfa": bool(row["mfa_enabled"])})
-    response.set_cookie(
-        "arkanos_energy_session", token, httponly=True, samesite="strict",
-        secure=COOKIE_SECURE, max_age=SESSION_TTL,
-    )
+    _set_session_cookie(response, token, SESSION_TTL)
     return {"username": row["username"], "role": row["role"]}
 
 
+@app.post("/api/auth/refresh")
+def refresh_session(
+    request: Request,
+    response: Response,
+    authorization: Optional[str] = Header(default=None),
+    user: dict = Depends(get_current_user),
+):
+    """Rotate active session token (new 256-bit jti + HMAC-SHA256 signature) while enforcing absolute max_exp."""
+    old_tok = _extract_request_token(request, authorization)
+    now_i = int(time.time())
+    prior_claims = verify_signed_session_token(old_tok) if (old_tok and old_tok.startswith("v5s.")) else None
+    max_exp_i = int(prior_claims["max_exp"]) if prior_claims else (now_i + SESSION_MAX_LIFETIME)
+    if max_exp_i <= now_i:
+        if old_tok:
+            SESSIONS.pop(old_tok, None)
+            with db() as conn:
+                revoke_session(conn, old_tok)
+        raise HTTPException(status_code=401, detail="تجاوزت الجلسة الحد الأقصى للمدة؛ يرجى إعادة تسجيل الدخول")
+    remaining = max(1, min(SESSION_TTL, max_exp_i - now_i))
+    new_token, new_claims = create_signed_session_token(
+        int(user["id"]),
+        user["username"],
+        user["role"],
+        remaining,
+        max_exp=max_exp_i,
+    )
+    ip = client_ip(request)
+    with db() as conn:
+        if old_tok:
+            revoke_session(conn, old_tok)
+        save_session(conn, new_token, int(user["id"]), user["username"], user["role"], ip, float(new_claims["exp"]))
+        log_audit(conn, user["username"], "SESSION_ROTATED", "user", user["id"], {"ip": ip})
+    if old_tok:
+        SESSIONS.pop(old_tok, None)
+        if prior_claims:
+            REVOKED_SESSION_JTIS.add(prior_claims["jti"])
+    SESSIONS[new_token] = {"id": int(user["id"]), "username": user["username"], "role": user["role"], "exp": float(new_claims["exp"])}
+    _set_session_cookie(response, new_token, remaining)
+    return {"rotated": True, "username": user["username"], "role": user["role"], "expires_in": remaining}
+
+
 @app.post("/api/auth/logout")
-def logout(request: Request, response: Response):
-    tok = request.cookies.get("arkanos_energy_session")
+def logout(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
+    tok = _extract_request_token(request, authorization)
     if tok:
         SESSIONS.pop(tok, None)
+        if tok.startswith("v5s."):
+            claims = verify_signed_session_token(tok)
+            if claims:
+                REVOKED_SESSION_JTIS.add(claims["jti"])
         with db() as conn:
             revoke_session(conn, tok)
-    response.delete_cookie("arkanos_energy_session")
+    response.delete_cookie(
+        "arkanos_energy_session",
+        path="/",
+        httponly=True,
+        samesite="strict",
+        secure=COOKIE_SECURE,
+    )
     return {"message": "تم تسجيل الخروج"}
 
 
@@ -1026,7 +1213,7 @@ def add_supplier(sup: SupplierIn, user: dict = Depends(require_role("holding_ceo
         c = conn.execute(
             "INSERT INTO suppliers (name, country, supply_mode, chain_hops, pop_verified, contact_info, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (sup.name.strip(), sup.country.strip(), sup.supply_mode, sup.chain_hops, 1 if sup.pop_verified else 0, sup.contact_info or "", now_m()),
+            (sup.name.strip(), sup.country.strip(), sup.supply_mode, sup.chain_hops, db_bool(conn, sup.pop_verified), sup.contact_info or "", now_m()),
         )
         sid = c.lastrowid
         log_audit(conn, user["username"], "CREATE_SUPPLIER", "supplier", sid, {"name": sup.name, "hops": sup.chain_hops})
@@ -1109,8 +1296,10 @@ def add_truck(truck: TruckIn, user: dict = Depends(require_role("holding_ceo", "
                  float(D(truck.service_interval_hours)), now_m()),
             )
             log_audit(conn, user["username"], "CREATE_TRUCK", "truck", plate, {"type": truck.truck_type})
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=400, detail="رقم اللوحة مسجل مسبقاً")
+    except Exception as exc:
+        if is_integrity_error(exc):
+            raise HTTPException(status_code=400, detail="رقم اللوحة مسجل مسبقاً")
+        raise
     return {"message": "تم إضافة الشاحنة"}
 
 
@@ -1888,7 +2077,7 @@ async def add_payment(
                     p.direction, p.category, float(amt_dec), amt_minor, p.currency, p.method, p.account_id,
                     p.deal_id, p.trip_id, p.supplier_id, p.counterparty.strip(), p.reference.strip(), p.note.strip(),
                     status, user["username"], created_at, approved_by, approved_at,
-                    fx_snap_id, json.dumps(fx_snapshot_obj, sort_keys=True, ensure_ascii=False),
+                    fx_snap_id, json.dumps(fx_snapshot_obj, sort_keys=True, ensure_ascii=False, default=str),
                     fx_rate_used, fx_rate_source, fx_effective_at, usd_eq_minor,
                 ),
             )
@@ -3072,13 +3261,15 @@ def create_user(req: UserCreateIn, user: dict = Depends(require_permission("user
     try:
         with db() as conn:
             c = conn.execute(
-                "INSERT INTO users (username, password_hash, role, is_active, created_at) VALUES (?, ?, ?, 1, ?)",
-                (uname, hash_pw(req.password), req.role, now_m()),
+                "INSERT INTO users (username, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?)",
+                (uname, hash_pw(req.password), req.role, db_bool(conn, True), _utc_ts_str() if is_pg_conn(conn) else now_m()),
             )
             uid = c.lastrowid
             log_audit(conn, user["username"], "CREATE_USER", "user", uid, {"username": uname, "role": req.role})
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=400, detail="اسم المستخدم موجود مسبقاً")
+    except Exception as exc:
+        if is_integrity_error(exc):
+            raise HTTPException(status_code=400, detail="اسم المستخدم موجود مسبقاً")
+        raise
     return {"id": uid, "username": uname, "role": req.role, "message": "تم إنشاء المستخدم"}
 
 
@@ -3090,8 +3281,9 @@ def toggle_user(uid: int, user: dict = Depends(require_permission("users.manage"
         row = conn.execute("SELECT username, is_active FROM users WHERE id = ?", (uid,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="المستخدم غير موجود")
-        new_active = 0 if row["is_active"] else 1
-        conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (new_active, uid))
+        new_active_bool = not bool(row["is_active"])
+        new_active = 1 if new_active_bool else 0
+        conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (db_bool(conn, new_active_bool), uid))
         if new_active == 0:
             revoke_user_sessions(conn, uid)
         log_audit(conn, user["username"], "TOGGLE_USER", "user", uid, {"username": row["username"], "is_active": new_active})

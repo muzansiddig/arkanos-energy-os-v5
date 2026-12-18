@@ -27,6 +27,12 @@ ALTER TABLE financial_outbox ADD CONSTRAINT financial_outbox_status_check
 
 CREATE INDEX IF NOT EXISTS ix_fin_outbox_due ON financial_outbox(status, next_attempt_at_utc, id);
 
+-- 3. Data Platform 100% SQLite-to-PostgreSQL Column Parity (Zero-Loss Migration Support)
+ALTER TABLE data_sources ADD COLUMN IF NOT EXISTS upstream_origin VARCHAR(120) NOT NULL DEFAULT '';
+ALTER TABLE canonical_market_data ADD COLUMN IF NOT EXISTS effective_at TIMESTAMPTZ;
+ALTER TABLE canonical_market_data ADD COLUMN IF NOT EXISTS ingested_at_utc TIMESTAMPTZ;
+ALTER TABLE canonical_market_data ADD COLUMN IF NOT EXISTS processed_at_utc TIMESTAMPTZ;
+
 INSERT INTO schema_migrations (version, description, checksum, status)
 VALUES ('004_v5_master_hardening', 'Master Directive Hardening: Hierarchical COA, Currency Restrictions, Outbox Worker Retry/Backoff/Dead-Letter', 'p0-master-v5.0.4', 'APPLIED')
 ON CONFLICT (version) DO NOTHING;

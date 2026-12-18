@@ -1,17 +1,14 @@
 """
-ARKANOS ENERGY OS — Unified Database Layer (SQLite Dev/Test + PostgreSQL Production)
+ARKANOS ENERGY OS — Unified Database Layer (SQLite Dev/Test + PostgreSQL / Neon Production)
 
 Provides a single consistent ACID SQL execution interface across:
 - SQLite 3 (local development & automated tests: WAL, FK ON, busy_timeout, BEGIN IMMEDIATE)
-- PostgreSQL 15+ (production multi-user deployment via ARKANOS_DATABASE_URL=postgresql://...
-  using psycopg v3 / psycopg2 connection pooling, SAVEPOINT-safe INSERT RETURNING,
-  row-level SELECT ... FOR UPDATE locking, and deadlock/serialization retry).
-
-CRITICAL FIX (FIN-01):
-- Previous PGConnectionAdapter called `self._conn.rollback()` if `RETURNING id` failed on a
-  table without an `id` column, which would abort the enclosing transaction.
-- Fixed via explicit non-`id` table detection + PostgreSQL `SAVEPOINT` fallback so multi-statement
-  financial transactions NEVER silently lose prior writes.
+- PostgreSQL 15+ / Neon (production multi-user & Vercel serverless deployment via
+  ARKANOS_DATABASE_URL / DATABASE_URL / POSTGRES_URL using psycopg v3 / psycopg2
+  with serverless-safe bounded connection pooling, SSL enforcement for remote hosts,
+  connect/statement timeouts, credential redaction, HybridRow sqlite3.Row parity,
+  SAVEPOINT-safe INSERT RETURNING, row-level SELECT ... FOR UPDATE locking, and
+  deadlock/serialization retry).
 """
 
 import logging
@@ -22,11 +19,13 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional, TypeVar
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 logger = logging.getLogger("arkanos.db")
 
 _INSERT_RE = re.compile(r"^\s*INSERT\s+", re.IGNORECASE)
 _INSERT_OR_IGNORE_RE = re.compile(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\s+", re.IGNORECASE)
+_INSERT_OR_REPLACE_RE = re.compile(r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+", re.IGNORECASE)
 _NO_ID_TABLES = frozenset({
     "schema_meta",
     "schema_migrations",
@@ -46,12 +45,44 @@ _NO_ID_TABLES = frozenset({
 T = TypeVar("T")
 
 
+def redact_database_url(url: str) -> str:
+    """Safely redact credentials from a PostgreSQL connection string before logging."""
+    if not url:
+        return ""
+    try:
+        p = urlparse(url)
+        if not p.scheme:
+            return "<redacted>"
+        host = p.hostname or ""
+        port = f":{p.port}" if p.port else ""
+        user = f"{p.username}:***@" if p.username else ""
+        return f"{p.scheme}://{user}{host}{port}{p.path}"
+    except Exception:
+        return "<redacted-db-url>"
+
+
 def get_database_url() -> str:
+    """
+    Resolve PostgreSQL connection URL with explicit deterministic precedence:
+      1. ARKANOS_DATABASE_URL (application-specific override)
+      2. DATABASE_URL (standard PaaS / Neon / Vercel Postgres primary URL)
+      3. POSTGRES_URL (Vercel Storage / Neon integration alias)
+    """
     return (
         os.getenv("ARKANOS_DATABASE_URL", "").strip()
         or os.getenv("DATABASE_URL", "").strip()
         or os.getenv("POSTGRES_URL", "").strip()
     )
+
+
+def get_database_url_source() -> str:
+    if os.getenv("ARKANOS_DATABASE_URL", "").strip():
+        return "ARKANOS_DATABASE_URL"
+    if os.getenv("DATABASE_URL", "").strip():
+        return "DATABASE_URL"
+    if os.getenv("POSTGRES_URL", "").strip():
+        return "POSTGRES_URL"
+    return "NONE"
 
 
 def is_postgres_url(url: Optional[str] = None) -> bool:
@@ -61,6 +92,72 @@ def is_postgres_url(url: Optional[str] = None) -> bool:
 
 def is_pg_conn(conn: Any) -> bool:
     return getattr(conn, "backend", "sqlite") == "postgresql"
+
+
+def db_bool(conn: Any, val: bool) -> Any:
+    """Return native BOOLEAN for PostgreSQL and INTEGER (1/0) for SQLite."""
+    return bool(val) if is_pg_conn(conn) else (1 if val else 0)
+
+
+def is_integrity_error(exc: Exception) -> bool:
+    """Detect SQLite IntegrityError or PostgreSQL Class 23 constraint violation (23505/23503/23514/23502)."""
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if sqlstate and str(sqlstate).startswith("23"):
+        return True
+    return exc.__class__.__name__ in (
+        "IntegrityError",
+        "UniqueViolation",
+        "ForeignKeyViolation",
+        "CheckViolation",
+        "NotNullViolation",
+    )
+
+
+def normalize_postgres_url(url: str) -> str:
+    """
+    Normalize a PostgreSQL URL for production & Neon serverless safety:
+    - Convert legacy `postgres://` scheme to `postgresql://`
+    - Automatically enforce `sslmode=require` for non-local hosts (e.g. Neon) if sslmode is not explicitly set
+    - Apply bounded `connect_timeout` if not explicitly set
+    """
+    parsed = urlparse(url.strip())
+    scheme = "postgresql" if parsed.scheme.lower() == "postgres" else parsed.scheme
+    qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    host = (parsed.hostname or "").lower()
+    is_local = host in ("localhost", "127.0.0.1", "::1", "postgres", "db")
+    if not is_local and "sslmode" not in qs:
+        qs["sslmode"] = os.getenv("ARKANOS_PG_SSLMODE", "require")
+    if "connect_timeout" not in qs:
+        qs["connect_timeout"] = os.getenv("ARKANOS_PG_CONNECT_TIMEOUT", "10")
+    return urlunparse(parsed._replace(scheme=scheme, query=urlencode(qs)))
+
+
+class HybridRow(dict):
+    """
+    Dict-compatible row wrapper that ALSO supports positional indexing (`row[0]`, `row[1]`)
+    just like `sqlite3.Row`, guaranteeing 100% SQLite/PostgreSQL query compatibility.
+    """
+
+    __slots__ = ("_values",)
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self._values = tuple(v for _, v in pairs)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _wrap_row(row: Any) -> Any:
+    if row is None or isinstance(row, HybridRow):
+        return row
+    if isinstance(row, dict):
+        return HybridRow(list(row.items()))
+    return row
 
 
 def translate_qmark_to_pyformat(sql: str) -> str:
@@ -97,21 +194,39 @@ def translate_sqlite_sql_to_pg(sql: str) -> str:
         s = _INSERT_OR_IGNORE_RE.sub("INSERT INTO ", s, count=1)
         if "ON CONFLICT" not in s.upper():
             s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
+    elif _INSERT_OR_REPLACE_RE.match(s):
+        # Translate legacy SQLite INSERT OR REPLACE for known single-PK upsert tables
+        tbl = _extract_insert_table(s)
+        s = _INSERT_OR_REPLACE_RE.sub("INSERT INTO ", s, count=1)
+        if "ON CONFLICT" not in s.upper():
+            if tbl == "fx_rates":
+                s = s.rstrip(";") + (
+                    " ON CONFLICT (currency) DO UPDATE SET per_usd = EXCLUDED.per_usd,"
+                    " updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by"
+                )
+            elif tbl == "user_sessions":
+                s = s.rstrip(";") + (
+                    " ON CONFLICT (token_hash) DO UPDATE SET user_id = EXCLUDED.user_id,"
+                    " username = EXCLUDED.username, role = EXCLUDED.role, source_ip = EXCLUDED.source_ip,"
+                    " expires_at = EXCLUDED.expires_at, created_at = EXCLUDED.created_at"
+                )
+            elif tbl == "schema_meta":
+                s = s.rstrip(";") + " ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v"
     return translate_qmark_to_pyformat(s)
 
 
 class _PGCursorWrapper:
-    """Wraps a PostgreSQL cursor to expose SQLite-compatible lastrowid & dict-like rows."""
+    """Wraps a PostgreSQL cursor to expose SQLite-compatible lastrowid & HybridRow rows."""
 
     def __init__(self, cur, lastrowid: Optional[int] = None):
         self._cur = cur
         self.lastrowid = lastrowid
 
     def fetchone(self):
-        return self._cur.fetchone()
+        return _wrap_row(self._cur.fetchone())
 
     def fetchall(self):
-        return self._cur.fetchall()
+        return [_wrap_row(r) for r in self._cur.fetchall()]
 
     @property
     def rowcount(self) -> int:
@@ -221,17 +336,18 @@ def run_with_deadlock_retry(fn: Callable[[], T], *, max_retries: int = 4, base_d
             if not is_retryable_concurrency_error(exc) or attempt >= max_retries - 1:
                 raise
             delay = base_delay * (2 ** attempt) + random.uniform(0, base_delay)
-            logger.warning("Retryable DB concurrency error (attempt %d/%d): %s", attempt + 1, max_retries, exc)
+            logger.warning("Retryable DB concurrency error (attempt %d/%d): %s", attempt + 1, max_retries, type(exc).__name__)
             time.sleep(delay)
     raise RuntimeError("Deadlock retry loop exhausted")
 
 
 _PG_POOL = None
+_PG_POOL_URL: Optional[str] = None
 
 
 def reset_pg_pool():
-    """Close and clear the global PostgreSQL pool (useful between test suites)."""
-    global _PG_POOL
+    """Close and clear the global PostgreSQL pool (useful on URL change or between test suites)."""
+    global _PG_POOL, _PG_POOL_URL
     if _PG_POOL is not None:
         kind, pool = _PG_POOL
         try:
@@ -242,20 +358,44 @@ def reset_pg_pool():
         except Exception:
             pass
         _PG_POOL = None
+        _PG_POOL_URL = None
 
 
 def _get_pg_pool(url: str):
-    """Lazily initialize a PostgreSQL connection pool (psycopg_pool or psycopg2.pool)."""
-    global _PG_POOL
-    if _PG_POOL is not None:
+    """
+    Lazily initialize a bounded PostgreSQL connection pool.
+    Automatically uses serverless-safe pool bounds (min=0, max=2, max_idle=30s) on Vercel
+    so concurrent serverless instances cannot exhaust Neon/PostgreSQL connection limits.
+    """
+    global _PG_POOL, _PG_POOL_URL
+    if _PG_POOL is not None and _PG_POOL_URL == url:
         return _PG_POOL
-    min_sz = int(os.getenv("ARKANOS_PG_POOL_MIN", "2"))
-    max_sz = int(os.getenv("ARKANOS_PG_POOL_MAX", "20"))
+    if _PG_POOL is not None and _PG_POOL_URL != url:
+        reset_pg_pool()
+
+    is_vercel = os.getenv("VERCEL", "") == "1"
+    default_min = "0" if is_vercel else "1"
+    default_max = "2" if is_vercel else "12"
+    min_sz = int(os.getenv("ARKANOS_PG_POOL_MIN", default_min))
+    max_sz = int(os.getenv("ARKANOS_PG_POOL_MAX", default_max))
+    pool_timeout = float(os.getenv("ARKANOS_PG_POOL_TIMEOUT", "10"))
+    max_idle = float(os.getenv("ARKANOS_PG_POOL_MAX_IDLE", "30" if is_vercel else "300"))
+
     try:
         from psycopg_pool import ConnectionPool
         from psycopg.rows import dict_row
 
-        _PG_POOL = ("psycopg_pool", ConnectionPool(url, min_size=min_sz, max_size=max_sz, kwargs={"row_factory": dict_row}))
+        pool = ConnectionPool(
+            url,
+            min_size=min_sz,
+            max_size=max_sz,
+            timeout=pool_timeout,
+            max_idle=max_idle,
+            check=ConnectionPool.check_connection,
+            kwargs={"row_factory": dict_row},
+        )
+        _PG_POOL = ("psycopg_pool", pool)
+        _PG_POOL_URL = url
         return _PG_POOL
     except ImportError:
         pass
@@ -263,14 +403,35 @@ def _get_pg_pool(url: str):
         from psycopg2.pool import ThreadedConnectionPool
         import psycopg2.extras
 
-        _PG_POOL = ("psycopg2_pool", ThreadedConnectionPool(min_sz, max_sz, url, cursor_factory=psycopg2.extras.RealDictCursor))
+        pool = ThreadedConnectionPool(
+            max(1, min_sz), max_sz, url, cursor_factory=psycopg2.extras.RealDictCursor
+        )
+        _PG_POOL = ("psycopg2_pool", pool)
+        _PG_POOL_URL = url
         return _PG_POOL
     except ImportError:
         return None
 
 
+def _apply_pg_session_timeouts(raw_conn) -> None:
+    """Apply bounded statement_timeout on a PostgreSQL connection (best-effort, PgBouncer-safe)."""
+    stmt_ms = int(os.getenv("ARKANOS_PG_STATEMENT_TIMEOUT_MS", "30000"))
+    if stmt_ms <= 0:
+        return
+    try:
+        cur = raw_conn.cursor()
+        cur.execute(f"SET statement_timeout = {stmt_ms}")
+        raw_conn.commit()
+    except Exception:
+        try:
+            raw_conn.rollback()
+        except Exception:
+            pass
+
+
 def _open_postgres(url: str) -> PGConnectionAdapter:
-    pooled = _get_pg_pool(url)
+    norm_url = normalize_postgres_url(url)
+    pooled = _get_pg_pool(norm_url)
     if pooled is not None:
         kind, pool = pooled
         if kind == "psycopg_pool":
@@ -283,25 +444,34 @@ def _open_postgres(url: str) -> PGConnectionAdapter:
             adapter = PGConnectionAdapter(raw, "psycopg2_pool")
             adapter.close = lambda: pool.putconn(raw)  # type: ignore[method-assign]
             return adapter
+    connect_timeout = int(os.getenv("ARKANOS_PG_CONNECT_TIMEOUT", "10"))
     try:
         import psycopg
         from psycopg.rows import dict_row
 
-        conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=10)
+        conn = psycopg.connect(norm_url, row_factory=dict_row, connect_timeout=connect_timeout)
+        _apply_pg_session_timeouts(conn)
         return PGConnectionAdapter(conn, "psycopg")
     except ImportError:
         pass
+    except Exception as exc:
+        logger.error("PostgreSQL connection failed (%s): %s", redact_database_url(norm_url), type(exc).__name__)
+        raise
     try:
         import psycopg2
         import psycopg2.extras
 
-        conn = psycopg2.connect(url, cursor_factory=psycopg2.extras.RealDictCursor, connect_timeout=10)
+        conn = psycopg2.connect(norm_url, cursor_factory=psycopg2.extras.RealDictCursor, connect_timeout=connect_timeout)
+        _apply_pg_session_timeouts(conn)
         return PGConnectionAdapter(conn, "psycopg2")
     except ImportError as exc:
         raise RuntimeError(
-            "PostgreSQL URL configured via ARKANOS_DATABASE_URL, but neither 'psycopg' nor 'psycopg2' is installed. "
+            "PostgreSQL URL configured, but neither 'psycopg' nor 'psycopg2' is installed. "
             "Install with: python -m pip install 'psycopg[binary,pool]>=3.2'"
         ) from exc
+    except Exception as exc:
+        logger.error("PostgreSQL connection failed (%s): %s", redact_database_url(norm_url), type(exc).__name__)
+        raise
 
 
 def open_connection(db_path: str, database_url: Optional[str] = None) -> Any:
@@ -331,5 +501,19 @@ def transaction(db_path: str, database_url: Optional[str] = None):
 def db_backend_info(db_path: str, database_url: Optional[str] = None) -> dict:
     url = database_url if database_url is not None else get_database_url()
     if is_postgres_url(url):
-        return {"engine": "postgresql", "multi_user_production_ready": True}
-    return {"engine": "sqlite", "multi_user_production_ready": False, "path_basename": os.path.basename(db_path)}
+        return {
+            "engine": "postgresql",
+            "storage_mode": "postgresql_durable",
+            "durable_multi_instance": True,
+            "multi_user_production_ready": True,
+            "url_env_source": get_database_url_source(),
+            "endpoint_redacted": redact_database_url(normalize_postgres_url(url)),
+        }
+    is_ephemeral = os.getenv("VERCEL", "") == "1" or str(db_path).replace("\\", "/").startswith("/tmp/")
+    return {
+        "engine": "sqlite",
+        "storage_mode": "ephemeral_sqlite" if is_ephemeral else "local_sqlite",
+        "durable_multi_instance": False,
+        "multi_user_production_ready": False,
+        "path_basename": os.path.basename(db_path),
+    }

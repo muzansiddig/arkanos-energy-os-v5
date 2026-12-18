@@ -22,12 +22,14 @@ import secrets
 import socket
 import struct
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 from urllib.parse import urlparse
 
 from fastapi import HTTPException
+
+from db_layer import is_pg_conn, is_postgres_url
 
 # =====================================================================
 # 1. Granular Deny-by-Default RBAC Permission Matrix
@@ -132,6 +134,9 @@ def permission_matrix_payload() -> dict:
 # 2. Schema Initialization (SQLite Enterprise Security Tables)
 # =====================================================================
 def ensure_security_schema(conn):
+    if is_pg_conn(conn):
+        # PostgreSQL schema is managed by versioned SQL migrations (001..004)
+        return
     c = conn.cursor()
     # Users is_active & TOTP MFA columns
     ucols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
@@ -207,17 +212,189 @@ def ensure_security_schema(conn):
 
 
 # =====================================================================
-# 3. Persistent Session & Login Throttle Helpers
+# 3. Persistent Session, Hardened HMAC-SHA256 Tokens & Login Throttle
 # =====================================================================
+_PROCESS_EPHEMERAL_SESSION_KEY: bytes = secrets.token_bytes(32)
+_FORBIDDEN_SECRET_SUBSTRINGS = ("CHANGE_ME", "DEV_", "arkanos-vercel-ephemeral", "default", "secret123")
+
+
+def _utc_ts_str(dt_or_str=None) -> str:
+    """Normalize SQLite TEXT and PostgreSQL TIMESTAMPTZ values to canonical UTC 'YYYY-MM-DD HH:MM:SS'."""
+    if dt_or_str is None:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(dt_or_str, datetime):
+        if dt_or_str.tzinfo is not None:
+            return dt_or_str.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        return dt_or_str.strftime("%Y-%m-%d %H:%M:%S")
+    s = str(dt_or_str).strip()
+    if s.endswith("+00:00"):
+        s = s[:-6]
+    elif s.endswith("Z"):
+        s = s[:-1]
+    return s.replace("T", " ")[:19]
+
+
+def _derive_session_hmac_key(secret_bytes: bytes) -> bytes:
+    return hashlib.sha256(b"arkanos-session-hmac-v2:" + secret_bytes).digest()
+
+
+def _is_strict_production(cfg) -> bool:
+    env_mode = cfg.get("ARKANOS_ENV", "development").strip().lower()
+    vercel_env = cfg.get("VERCEL_ENV", "").strip().lower()
+    return env_mode == "production" or vercel_env == "production"
+
+
+def get_session_signing_keys(env: Optional[dict] = None, *, allow_ephemeral_dev: bool = True) -> list[bytes]:
+    """
+    Return ordered list of HMAC-SHA256 signing keys: [primary, optional_previous_for_rotation].
+    SECURITY RULES:
+    - NEVER falls back to hardcoded strings, ARKANOS_CEO_PASS, or ARKANOS_AUDIT_SIGNING_KEY.
+    - In production (or when allow_ephemeral_dev=False), missing ARKANOS_SESSION_SECRET returns [] (fail-closed).
+    - In non-production dev/test, falls back ONLY to a per-process 256-bit CSPRNG key.
+    """
+    cfg = env if env is not None else os.environ
+    primary_raw = cfg.get("ARKANOS_SESSION_SECRET", "").strip()
+    prev_raw = cfg.get("ARKANOS_SESSION_SECRET_PREVIOUS", "").strip()
+
+    keys: list[bytes] = []
+    if primary_raw:
+        keys.append(_derive_session_hmac_key(primary_raw.encode("utf-8")))
+        if prev_raw and prev_raw != primary_raw:
+            keys.append(_derive_session_hmac_key(prev_raw.encode("utf-8")))
+        return keys
+
+    if _is_strict_production(cfg) or not allow_ephemeral_dev:
+        return []
+    return [_derive_session_hmac_key(_PROCESS_EPHEMERAL_SESSION_KEY)]
+
+
+def create_signed_session_token(
+    user_id: int,
+    username: str,
+    role: str,
+    ttl_sec: int,
+    *,
+    max_lifetime_sec: Optional[int] = None,
+    iat: Optional[int] = None,
+    max_exp: Optional[int] = None,
+    env: Optional[dict] = None,
+    allow_ephemeral_dev: bool = True,
+) -> tuple[str, dict]:
+    """
+    Create a cryptographically signed v2 session token:
+      `v5s.<base64url(canonical_json)>.<64-char full HMAC-SHA256 hex>`
+    Contains 256-bit random `jti`, `uid`, `sub`, `role`, `iat`, sliding `exp`, and absolute `max_exp`.
+    """
+    keys = get_session_signing_keys(env=env, allow_ephemeral_dev=allow_ephemeral_dev)
+    if not keys:
+        raise RuntimeError("ARKANOS_SESSION_SECRET is required to sign sessions in production")
+    now_i = int(time.time()) if iat is None else int(iat)
+    abs_max = max_lifetime_sec if max_lifetime_sec is not None else max(int(ttl_sec) * 3, 24 * 3600)
+    resolved_max_exp = int(max_exp) if max_exp is not None else (now_i + abs_max)
+    resolved_exp = min(now_i + int(ttl_sec), resolved_max_exp)
+    claims = {
+        "v": 2,
+        "jti": secrets.token_urlsafe(32),
+        "uid": int(user_id),
+        "sub": str(username),
+        "role": str(role),
+        "iat": now_i,
+        "exp": resolved_exp,
+        "max_exp": resolved_max_exp,
+    }
+    raw_json = json.dumps(claims, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
+    sig = hmac.new(keys[0], payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"v5s.{payload_b64}.{sig}", claims
+
+
+def verify_signed_session_token(
+    token: str,
+    *,
+    now_ts: Optional[float] = None,
+    env: Optional[dict] = None,
+    allow_ephemeral_dev: bool = True,
+) -> Optional[dict]:
+    """
+    Verify a v5s.<b64>.<64-hex-hmac> session token using constant-time HMAC-SHA256 verification.
+    Supports seamless secret rotation via ARKANOS_SESSION_SECRET_PREVIOUS.
+    Rejects truncated signatures, modified payloads, expired tokens, and missing secrets.
+    """
+    if not token or not isinstance(token, str) or not token.startswith("v5s."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, payload_b64, sig = parts
+    # Enforce full 256-bit (64 hex chars) HMAC-SHA256 digest
+    if len(sig) != 64 or any(ch not in "0123456789abcdef" for ch in sig):
+        return None
+
+    keys = get_session_signing_keys(env=env, allow_ephemeral_dev=allow_ephemeral_dev)
+    if not keys:
+        return None
+
+    matched_idx = -1
+    payload_bytes = payload_b64.encode("ascii", errors="ignore")
+    for idx, k in enumerate(keys):
+        expected = hmac.new(k, payload_bytes, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig, expected):
+            matched_idx = idx
+            break
+    if matched_idx < 0:
+        return None
+
+    try:
+        pad = "=" * ((4 - len(payload_b64) % 4) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload_b64 + pad).decode("utf-8"))
+        if not isinstance(claims, dict) or claims.get("v") != 2:
+            return None
+        jti = str(claims["jti"])
+        uid = int(claims["uid"])
+        sub = str(claims["sub"])
+        role = str(claims["role"])
+        iat = int(claims["iat"])
+        exp = int(claims["exp"])
+        max_exp = int(claims["max_exp"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+    if len(jti) < 32 or not sub or not role:
+        return None
+    now = time.time() if now_ts is None else float(now_ts)
+    if iat > now + 60:
+        return None
+    if exp <= now or max_exp <= now or exp > max_exp:
+        return None
+
+    return {
+        "id": uid,
+        "username": sub,
+        "role": role,
+        "jti": jti,
+        "iat": iat,
+        "exp": float(exp),
+        "max_exp": float(max_exp),
+        "verified_with_previous_key": matched_idx > 0,
+    }
+
+
 def token_digest(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def save_session(conn, raw_token: str, user_id: int, username: str, role: str, source_ip: str, exp: float):
     conn.execute(
-        "INSERT OR REPLACE INTO user_sessions (token_hash, user_id, username, role, source_ip, expires_at, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (token_digest(raw_token), user_id, username, role, source_ip, exp, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        """INSERT INTO user_sessions (token_hash, user_id, username, role, source_ip, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (token_hash) DO UPDATE SET
+               user_id = EXCLUDED.user_id,
+               username = EXCLUDED.username,
+               role = EXCLUDED.role,
+               source_ip = EXCLUDED.source_ip,
+               expires_at = EXCLUDED.expires_at,
+               created_at = EXCLUDED.created_at""",
+        (token_digest(raw_token), user_id, username, role, source_ip, exp, _utc_ts_str()),
     )
 
 
@@ -231,13 +408,13 @@ def load_session(conn, raw_token: str) -> Optional[dict]:
     ).fetchone()
     if not row:
         return None
-    if row["is_active"] == 0:
+    if not row["is_active"]:
         conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (row["user_id"],))
         return None
-    if row["expires_at"] < time.time():
+    if float(row["expires_at"]) < time.time():
         conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (th,))
         return None
-    return {"id": row["user_id"], "username": row["username"], "role": row["role"], "exp": row["expires_at"]}
+    return {"id": int(row["user_id"]), "username": row["username"], "role": row["role"], "exp": float(row["expires_at"])}
 
 
 def revoke_session(conn, raw_token: str):
@@ -296,7 +473,7 @@ def create_audit_checkpoint(conn, actor: str, checkpoint_file: Optional[str] = N
     if not row:
         raise HTTPException(status_code=400, detail="لا توجد سجلات تدقيق موثقة لإنشاء نقطة تحقق")
     checked_count = conn.execute("SELECT COUNT(*) FROM audit_logs WHERE row_hash IS NOT NULL").fetchone()[0]
-    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    created_at = _utc_ts_str()
     sig = _sign_checkpoint(row["id"], row["row_hash"], checked_count, created_at)
 
     anchor_path = (checkpoint_file if checkpoint_file is not None else os.getenv("ARKANOS_AUDIT_CHECKPOINT_FILE", "")).strip()
@@ -378,7 +555,7 @@ def verify_external_checkpoints(conn, checkpoint_file: Optional[str] = None) -> 
         db_cps = []
 
     for cp in db_cps:
-        expected_sig = _sign_checkpoint(int(cp["max_audit_id"]), cp["last_row_hash"], int(cp["checked_count"]), cp["created_at"])
+        expected_sig = _sign_checkpoint(int(cp["max_audit_id"]), cp["last_row_hash"], int(cp["checked_count"]), _utc_ts_str(cp["created_at"]))
         if not hmac.compare_digest(expected_sig, cp["hmac_signature"] or ""):
             return {
                 "external_anchor_configured": ext_configured,
@@ -693,26 +870,61 @@ def check_webhook_replay(conn, timestamp_hdr: Optional[str], nonce_hdr: Optional
 
 def validate_production_config(env: Optional[dict] = None) -> list[str]:
     """
-    Fail-safe startup validator for ARKANOS_ENV=production.
-    Returns list of critical config errors; raises RuntimeError if called in strict mode.
+    Fail-safe startup validator for production (`ARKANOS_ENV=production` or `VERCEL_ENV=production`).
+    Enforces:
+    - Authoritative PostgreSQL database configured (disables ephemeral `/tmp` SQLite fallback in production!)
+    - Dedicated cryptographically strong `ARKANOS_SESSION_SECRET` (>= 32 chars, no hardcoded/shared fallback)
+    - Secure cookie flag, strong audit signing key, webhook secret, backup key, and seed password strength.
     """
     cfg = env if env is not None else os.environ
-    mode = cfg.get("ARKANOS_ENV", "development").strip().lower()
-    if mode != "production":
+    env_mode = cfg.get("ARKANOS_ENV", "development").strip().lower()
+    vercel_env = cfg.get("VERCEL_ENV", "").strip().lower()
+    if env_mode != "production" and vercel_env != "production":
         return []
+
     errors: list[str] = []
-    if cfg.get("ARKANOS_COOKIE_SECURE", "0") != "1":
+    db_url = (
+        cfg.get("ARKANOS_DATABASE_URL", "").strip()
+        or cfg.get("DATABASE_URL", "").strip()
+        or cfg.get("POSTGRES_URL", "").strip()
+    )
+    allow_ephemeral_preview = (
+        env_mode != "production"
+        and vercel_env == "production"
+        and cfg.get("ARKANOS_ALLOW_EPHEMERAL_SQLITE", "0").strip() == "1"
+    )
+    if not is_postgres_url(db_url) and not allow_ephemeral_preview:
+        errors.append(
+            "PostgreSQL is required in production (set DATABASE_URL, POSTGRES_URL, or ARKANOS_DATABASE_URL); "
+            "ephemeral SQLite fallback is disabled"
+        )
+
+    # Cookie Secure enforcement (defaults to '1' when VERCEL=1 or ARKANOS_ENV=production unless explicitly set to '0')
+    cookie_sec = cfg.get("ARKANOS_COOKIE_SECURE")
+    if cookie_sec is not None and cookie_sec.strip() != "1":
         errors.append("ARKANOS_COOKIE_SECURE must be '1' in production")
+    elif cookie_sec is None and cfg.get("VERCEL", "") != "1" and env_mode == "production":
+        errors.append("ARKANOS_COOKIE_SECURE must be '1' in production")
+
+    sess_secret = cfg.get("ARKANOS_SESSION_SECRET", "").strip()
+    if len(sess_secret) < 32 or any(bad.lower() in sess_secret.lower() for bad in _FORBIDDEN_SECRET_SUBSTRINGS):
+        errors.append("ARKANOS_SESSION_SECRET must be a dedicated >=32-char secret in production (no hardcoded defaults)")
+
     sign_key = cfg.get("ARKANOS_AUDIT_SIGNING_KEY", "").strip()
-    if len(sign_key) < 24 or "CHANGE_ME" in sign_key or "DEV_" in sign_key:
-        errors.append("ARKANOS_AUDIT_SIGNING_KEY must be a strong >=24-char secret in production")
-    wh_sec = cfg.get("ARKANOS_WEBHOOK_SECRET", "").strip()
-    if len(wh_sec) < 16 or "CHANGE_ME" in wh_sec:
-        errors.append("ARKANOS_WEBHOOK_SECRET must be a strong >=16-char secret in production")
-    for pvar in ("ARKANOS_CEO_PASS", "ARKANOS_ACC_PASS", "ARKANOS_BROKER_PASS", "ARKANOS_OPS_PASS"):
-        val = cfg.get(pvar, "")
-        if val and ("CHANGE_ME" in val or len(val) < 12):
-            errors.append(f"{pvar} must not be a placeholder and must be >=12 chars in production")
-    if not cfg.get("ARKANOS_BACKUP_KEY", "").strip():
-        errors.append("ARKANOS_BACKUP_KEY must be configured for encrypted backups in production")
+    if env_mode == "production":
+        if len(sign_key) < 24 or "CHANGE_ME" in sign_key or "DEV_" in sign_key:
+            errors.append("ARKANOS_AUDIT_SIGNING_KEY must be a strong >=24-char secret in production")
+        if sess_secret and sign_key and sess_secret == sign_key:
+            errors.append("ARKANOS_SESSION_SECRET must be distinct from ARKANOS_AUDIT_SIGNING_KEY")
+        wh_sec = cfg.get("ARKANOS_WEBHOOK_SECRET", "").strip()
+        if len(wh_sec) < 16 or "CHANGE_ME" in wh_sec:
+            errors.append("ARKANOS_WEBHOOK_SECRET must be a strong >=16-char secret in production")
+        for pvar in ("ARKANOS_CEO_PASS", "ARKANOS_ACC_PASS", "ARKANOS_BROKER_PASS", "ARKANOS_OPS_PASS"):
+            val = cfg.get(pvar, "")
+            if val and ("CHANGE_ME" in val or len(val) < 12):
+                errors.append(f"{pvar} must not be a placeholder and must be >=12 chars in production")
+            if sess_secret and val and sess_secret == val:
+                errors.append(f"ARKANOS_SESSION_SECRET must not reuse {pvar}")
+        if not cfg.get("ARKANOS_BACKUP_KEY", "").strip():
+            errors.append("ARKANOS_BACKUP_KEY must be configured for encrypted backups in production")
     return errors

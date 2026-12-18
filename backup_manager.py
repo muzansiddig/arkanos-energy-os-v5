@@ -179,7 +179,8 @@ def create_postgres_backup(
     if proc.returncode != 0:
         if os.path.exists(raw_path):
             os.remove(raw_path)
-        raise RuntimeError(f"pg_dump failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        err_txt = proc.stderr.strip().replace(database_url, "<redacted-db-url>")
+        raise RuntimeError(f"pg_dump failed (exit {proc.returncode}): {err_txt}")
 
     plain_sha = sha256_file(raw_path)
     encrypted = False
@@ -250,7 +251,8 @@ def restore_postgres_backup(
             check=False,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"pg_restore failed (exit {proc.returncode}): {proc.stderr.strip()}")
+            err_txt = proc.stderr.strip().replace(target_database_url, "<redacted-db-url>")
+            raise RuntimeError(f"pg_restore failed (exit {proc.returncode}): {err_txt}")
     finally:
         if os.path.exists(temp_dump):
             os.remove(temp_dump)

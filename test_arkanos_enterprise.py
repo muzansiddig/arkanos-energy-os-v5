@@ -631,7 +631,9 @@ def test_ent_09_mfa_prod_failsafe_webhook_replay_connectors_and_metrics(tmp_path
     assert len(errs) >= 4
     strong_env = {
         "ARKANOS_ENV": "production",
+        "DATABASE_URL": "postgresql://arkanos_prod:StrongPass123@pg.internal:5432/arkanos",
         "ARKANOS_COOKIE_SECURE": "1",
+        "ARKANOS_SESSION_SECRET": "prod-session-signing-secret-32-chars-min!!",
         "ARKANOS_WEBHOOK_SECRET": "prod-webhook-secret-32-chars-minimum!!",
         "ARKANOS_AUDIT_SIGNING_KEY": "prod-audit-signing-key-32-chars-min!!",
         "ARKANOS_BACKUP_KEY": bm.generate_backup_key(),
