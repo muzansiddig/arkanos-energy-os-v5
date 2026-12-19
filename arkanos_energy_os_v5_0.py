@@ -2471,6 +2471,11 @@ def reverse_payment(
                     (user["username"], ts, reason, pid),
                 )
 
+            fx_snap_param = (
+                json.dumps(p["fx_snapshot_json"], ensure_ascii=False, default=str)
+                if isinstance(p["fx_snapshot_json"], (dict, list))
+                else p["fx_snapshot_json"]
+            )
             c = conn.execute(
                 """INSERT INTO payments (
                     voucher_no, direction, category, amount, amount_minor, currency, method, account_id,
@@ -2483,7 +2488,7 @@ def reverse_payment(
                     p["deal_id"], p["trip_id"], p["supplier_id"], p["counterparty"], p["reference"],
                     f"{'PARTIAL ' if is_partial else ''}REVERSAL of {p['voucher_no']}: {reason}",
                     user["username"], ts, user["username"], ts, user["username"], ts, reason,
-                    pid, p["fx_snapshot_id"], p["fx_snapshot_json"], p["fx_rate_used"], p["fx_rate_source"], p["fx_effective_at"], rev_usd_minor,
+                    pid, p["fx_snapshot_id"], fx_snap_param, p["fx_rate_used"], p["fx_rate_source"], p["fx_effective_at"], rev_usd_minor,
                 ),
             )
             reversal_id = c.lastrowid
@@ -2690,7 +2695,7 @@ DOC_CSS = (
 _CAT_LABELS_EN = {
     "DEAL_RECEIPT": "Deal Receipt", "FREIGHT_RECEIPT": "Freight Receipt", "SUPPLIER_PAYMENT": "Supplier Payment",
     "FUEL": "Fuel", "DRIVER_ALLOWANCE": "Driver Allowance", "MAINTENANCE": "Maintenance",
-    "PAYROLL": "Payroll", "OTHER_OPEX": "Other Expense", "HOLDING_TRANSFER": "Holding Transfer",
+    "SALARY": "Salary", "PAYROLL": "Payroll", "OTHER_EXPENSE": "Other Expense", "HOLDING_TRANSFER": "Holding Transfer",
 }
 _METHOD_LABELS_EN = {
     "CASH": "Cash", "BANK_TRANSFER": "Bank Transfer", "MOBILE_WALLET": "Mobile Wallet",

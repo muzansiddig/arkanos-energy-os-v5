@@ -623,9 +623,9 @@ UI_HTML = """<!DOCTYPE html>
         <div class="tb-end">
           <div class="tb-search" role="search">
             <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input id="global_search" placeholder="بحث سريع بالسند / المرجع..." onkeydown="if(event.key==='Enter') quickSearchJump()" oninput="quickSearch(this.value)" />
+            <input id="global_search" aria-label="بحث سريع بالسند / المرجع..." placeholder="بحث سريع بالسند / المرجع..." onkeydown="if(event.key==='Enter') quickSearchJump()" oninput="quickSearch(this.value)" />
           </div>
-          <select id="display_cur" onchange="refresh()" style="width:auto;min-height:34px;padding:4px 10px;background:var(--bg-main);" title="عملة العرض">
+          <select id="display_cur" aria-label="عملة العرض" onchange="refresh()" style="width:auto;min-height:34px;padding:4px 10px;background:var(--bg-main);" title="عملة العرض">
             <option>USD</option><option>SAR</option><option>AED</option><option>SDG</option>
           </select>
           <button type="button" id="lang_toggle_btn" class="lang-btn" onclick="toggleLang()" title="Switch Language">EN</button>
@@ -701,27 +701,27 @@ UI_HTML = """<!DOCTYPE html>
             <div class="pnl" id="pnl_deal">
               <h2><span class="pnl-title-left"><span class="sec-ico"><svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>تسجيل وتأهيل صفقة</span></h2>
               <div class="r2">
-                <div class="fg"><label>النوع</label><select id="d_type"><option value="B2C_TRUCK">صهاريج B2C</option><option value="B2C_DRUM">براميل/زيوت B2C</option><option value="B2B_VESSEL">باخرة B2B</option></select></div>
-                <div class="fg"><label>العميل</label><input id="d_cli" placeholder="شركة تعدين / مستورد" /></div>
+                <div class="fg"><label for="d_type">النوع</label><select id="d_type"><option value="B2C_TRUCK">صهاريج B2C</option><option value="B2C_DRUM">براميل/زيوت B2C</option><option value="B2B_VESSEL">باخرة B2B</option></select></div>
+                <div class="fg"><label for="d_cli">العميل</label><input id="d_cli" placeholder="شركة تعدين / مستورد" /></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>المنتج</label><input id="d_prd" value="Diesel EN590" /></div>
-                <div class="fg"><label>الكمية</label><input id="d_vol" type="number" step="0.01" value="36000" /></div>
+                <div class="fg"><label for="d_prd">المنتج</label><input id="d_prd" value="Diesel EN590" /></div>
+                <div class="fg"><label for="d_vol">الكمية</label><input id="d_vol" type="number" step="0.01" value="36000" /></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>سعر الوحدة</label><input id="d_prc" type="number" step="0.01" value="0.95" /></div>
-                <div class="fg"><label>العمولة/الهامش للوحدة</label><input id="d_mrg" type="number" step="0.01" value="0.08" /></div>
+                <div class="fg"><label for="d_prc">سعر الوحدة</label><input id="d_prc" type="number" step="0.01" value="0.95" /></div>
+                <div class="fg"><label for="d_mrg">العمولة/الهامش للوحدة</label><input id="d_mrg" type="number" step="0.01" value="0.08" /></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>العملة</label><select id="d_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
-                <div class="fg"><label>التسليم</label><input id="d_loc" value="بورتسودان" /></div>
+                <div class="fg"><label for="d_cur">العملة</label><select id="d_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
+                <div class="fg"><label for="d_loc">التسليم</label><input id="d_loc" value="بورتسودان" /></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>الدفع</label><select id="d_pay"><option value="CASH_ON_DELIVERY">نقدي/تحويل عند التسليم</option><option value="UAE_BANK">بنك الإمارات</option><option value="KSA_BANK">بنك السعودية</option><option value="LC">LC</option><option value="SBLC">SBLC</option><option value="UNVERIFIED">غير مؤكد</option></select></div>
-                <div class="fg"><label>تاريخ الاستحقاق (اختياري)</label><input id="d_due" type="date" /></div>
+                <div class="fg"><label for="d_pay">الدفع</label><select id="d_pay"><option value="CASH_ON_DELIVERY">نقدي/تحويل عند التسليم</option><option value="UAE_BANK">بنك الإمارات</option><option value="KSA_BANK">بنك السعودية</option><option value="LC">LC</option><option value="SBLC">SBLC</option><option value="UNVERIFIED">غير مؤكد</option></select></div>
+                <div class="fg"><label for="d_due">تاريخ الاستحقاق (اختياري)</label><input id="d_due" type="date" /></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>المورد (اختياري)</label><select id="d_sup"><option value="">بدون مورد</option></select></div>
+                <div class="fg"><label for="d_sup">المورد (اختياري)</label><select id="d_sup"><option value="">بدون مورد</option></select></div>
                 <div class="fg" style="display:flex;align-items:flex-end;padding-bottom:6px;"><label style="margin:0;cursor:pointer;"><input type="checkbox" id="d_ovr" /> تجاوز الحد الأدنى (CEO)</label></div>
               </div>
               <button class="btn" style="width:100%;" onclick="addDeal()">تسجيل الصفقة</button>
@@ -745,8 +745,8 @@ UI_HTML = """<!DOCTYPE html>
           <div class="g-split">
             <div class="pnl" id="box_add_sup">
               <h2><span class="pnl-title-left"><span class="sec-ico"><svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>إضافة مورد جديد</span></h2>
-              <div class="fg"><label>اسم المورد</label><input id="sp_n" placeholder="مورد معتمد" /></div>
-              <div class="fg"><label>الدولة</label><input id="sp_c" placeholder="الإمارات / السعودية" /></div>
+              <div class="fg"><label for="sp_n">اسم المورد</label><input id="sp_n" placeholder="مورد معتمد" /></div>
+              <div class="fg"><label for="sp_c">الدولة</label><input id="sp_c" placeholder="الإمارات / السعودية" /></div>
               <button class="btn" id="btn_add_sup" style="width:100%;" onclick="addSupplier()">حفظ المورد</button>
             </div>
             <div class="pnl" id="pnl_sup">
@@ -775,19 +775,19 @@ UI_HTML = """<!DOCTYPE html>
           <div class="pnl" id="pnl_pay_form">
             <h2><span class="pnl-title-left"><span class="sec-ico"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2v20"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg></span>تسجيل دفعة (سند قبض / صرف)</span></h2>
             <div class="r4">
-              <div class="fg"><label>التصنيف</label><select id="p_cat" onchange="syncPayCategory()"><option value="DEAL_RECEIPT">قبض صفقة (وارد)</option><option value="FREIGHT_RECEIPT">قبض نولون (وارد)</option><option value="SUPPLIER_PAYMENT">سداد مورد (صادر)</option><option value="FUEL">وقود (صادر)</option><option value="DRIVER_ALLOWANCE">نثريات سائق (صادر)</option><option value="MAINTENANCE">صيانة (صادر)</option><option value="SALARY">رواتب (صادر)</option><option value="OTHER_EXPENSE">مصروفات أخرى (صادر)</option></select></div>
-              <div class="fg"><label>المبلغ</label><input id="p_amt" type="number" step="0.01" min="0.01" placeholder="0.00" /></div>
-              <div class="fg"><label>العملة</label><select id="p_cur" onchange="fillAccounts()"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
-              <div class="fg"><label>طريقة الدفع</label><select id="p_method" onchange="fillAccounts()"><option value="CASH">نقدي</option><option value="BANK_TRANSFER">تحويل بنكي</option><option value="MOBILE_WALLET">محفظة إلكترونية</option><option value="CHEQUE">شيك</option><option value="LC">LC</option><option value="SBLC">SBLC</option></select></div>
+              <div class="fg"><label for="p_cat">التصنيف</label><select id="p_cat" onchange="syncPayCategory()"><option value="DEAL_RECEIPT">قبض صفقة (وارد)</option><option value="FREIGHT_RECEIPT">قبض نولون (وارد)</option><option value="SUPPLIER_PAYMENT">سداد مورد (صادر)</option><option value="FUEL">وقود (صادر)</option><option value="DRIVER_ALLOWANCE">نثريات سائق (صادر)</option><option value="MAINTENANCE">صيانة (صادر)</option><option value="SALARY">رواتب (صادر)</option><option value="OTHER_EXPENSE">مصروفات أخرى (صادر)</option></select></div>
+              <div class="fg"><label for="p_amt">المبلغ</label><input id="p_amt" type="number" step="0.01" min="0.01" placeholder="0.00" /></div>
+              <div class="fg"><label for="p_cur">العملة</label><select id="p_cur" onchange="fillAccounts()"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
+              <div class="fg"><label for="p_method">طريقة الدفع</label><select id="p_method" onchange="fillAccounts()"><option value="CASH">نقدي</option><option value="BANK_TRANSFER">تحويل بنكي</option><option value="MOBILE_WALLET">محفظة إلكترونية</option><option value="CHEQUE">شيك</option><option value="LC">LC</option><option value="SBLC">SBLC</option></select></div>
             </div>
             <div class="r4">
               <div class="fg"><label>الحساب <small id="p_acct_info" style="color:var(--gold-text);font-weight:500;"></small></label><select id="p_acct" onchange="showAcctInfo()"></select></div>
-              <div class="fg" id="fg_p_deal"><label>الصفقة المرتبطة</label><select id="p_deal"><option value="">—</option></select></div>
-              <div class="fg" id="fg_p_trip"><label>الرحلة المرتبطة</label><select id="p_trip"><option value="">—</option></select></div>
-              <div class="fg" id="fg_p_sup"><label>المورد المرتبط</label><select id="p_sup"><option value="">—</option></select></div>
-              <div class="fg"><label>الطرف الآخر</label><input id="p_cp" placeholder="اسم الدافع/المستلم" /></div>
-              <div class="fg"><label>رقم المرجع</label><input id="p_ref" placeholder="رقم العملية" /></div>
-              <div class="fg"><label>ملاحظات</label><input id="p_note" placeholder="تفاصيل اختيارية" /></div>
+              <div class="fg" id="fg_p_deal"><label for="p_deal">الصفقة المرتبطة</label><select id="p_deal"><option value="">—</option></select></div>
+              <div class="fg" id="fg_p_trip"><label for="p_trip">الرحلة المرتبطة</label><select id="p_trip"><option value="">—</option></select></div>
+              <div class="fg" id="fg_p_sup"><label for="p_sup">المورد المرتبط</label><select id="p_sup"><option value="">—</option></select></div>
+              <div class="fg"><label for="p_cp">الطرف الآخر</label><input id="p_cp" placeholder="اسم الدافع/المستلم" /></div>
+              <div class="fg"><label for="p_ref">رقم المرجع</label><input id="p_ref" placeholder="رقم العملية" /></div>
+              <div class="fg"><label for="p_note">ملاحظات</label><input id="p_note" placeholder="تفاصيل اختيارية" /></div>
             </div>
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
               <div id="p_thresh_hint" style="font-size:12px;color:var(--text-sec);">الدفعات التي تتجاوز حد الاعتماد (للمحاسب) تنتظر موافقة المدير التنفيذي.</div>
@@ -824,13 +824,13 @@ UI_HTML = """<!DOCTYPE html>
           <div class="g-split">
             <div class="pnl" id="pnl_acc_add">
               <h2><span class="pnl-title-left"><span class="sec-ico"><svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>إضافة حساب مالي (CEO)</span></h2>
-              <div class="fg"><label>اسم الحساب</label><input id="acc_name" placeholder="بنك الخرطوم - الجاري" /></div>
+              <div class="fg"><label for="acc_name">اسم الحساب</label><input id="acc_name" placeholder="بنك الخرطوم - الجاري" /></div>
               <div class="r2">
-                <div class="fg"><label>النوع</label><select id="acc_type"><option value="CASH">خزينة نقدية</option><option value="BANK">حساب بنكي</option><option value="MOBILE_WALLET">محفظة إلكترونية</option><option value="LC_FACILITY">تسهيل LC</option></select></div>
-                <div class="fg"><label>العملة</label><select id="acc_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
+                <div class="fg"><label for="acc_type">النوع</label><select id="acc_type"><option value="CASH">خزينة نقدية</option><option value="BANK">حساب بنكي</option><option value="MOBILE_WALLET">محفظة إلكترونية</option><option value="LC_FACILITY">تسهيل LC</option></select></div>
+                <div class="fg"><label for="acc_cur">العملة</label><select id="acc_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
               </div>
-              <div class="fg"><label>البنك / الجهة</label><input id="acc_bank" placeholder="اسم البنك" /></div>
-              <div class="fg"><label>آخر 4 أرقام من الحساب (لا تُدخل الرقم الكامل)</label><input id="acc_ref" maxlength="24" placeholder="مثال: 4321" /></div>
+              <div class="fg"><label for="acc_bank">البنك / الجهة</label><input id="acc_bank" placeholder="اسم البنك" /></div>
+              <div class="fg"><label for="acc_ref">آخر 4 أرقام من الحساب (لا تُدخل الرقم الكامل)</label><input id="acc_ref" maxlength="24" placeholder="مثال: 4321" /></div>
               <button class="btn" style="width:100%;" onclick="addAccount()">إضافة حساب</button>
             </div>
             <div class="pnl" id="pnl_accounts">
@@ -841,10 +841,10 @@ UI_HTML = """<!DOCTYPE html>
           <div class="pnl" id="pnl_acct_transfer" style="margin-top:16px;">
             <h2><span class="pnl-title-left"><span class="sec-ico"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg></span>تحويل داخلي بين الحسابات (Treasury Transfer · CEO)</span></h2>
             <div class="r4">
-              <div class="fg"><label>من حساب</label><select id="tr_from"></select></div>
-              <div class="fg"><label>إلى حساب</label><select id="tr_to"></select></div>
-              <div class="fg"><label>المبلغ (بعملة الحساب المصدر)</label><input id="tr_amt" type="number" step="0.01" min="0.01" placeholder="0.00" /></div>
-              <div class="fg"><label>بيان التحويل</label><input id="tr_memo" placeholder="تغذية حساب / تحويل خزينة" /></div>
+              <div class="fg"><label for="tr_from">من حساب</label><select id="tr_from"></select></div>
+              <div class="fg"><label for="tr_to">إلى حساب</label><select id="tr_to"></select></div>
+              <div class="fg"><label for="tr_amt">المبلغ (بعملة الحساب المصدر)</label><input id="tr_amt" type="number" step="0.01" min="0.01" placeholder="0.00" /></div>
+              <div class="fg"><label for="tr_memo">بيان التحويل</label><input id="tr_memo" placeholder="تغذية حساب / تحويل خزينة" /></div>
             </div>
             <button class="btn" onclick="executeAccountTransfer()">تنفيذ التحويل وترحيل القيد</button>
           </div>
@@ -931,15 +931,15 @@ UI_HTML = """<!DOCTYPE html>
             <div class="pnl" style="max-width:740px;">
               <h2><span class="pnl-title-left">ترحيل قيد يومي متوازن (CEO)</span></h2>
               <div class="r2">
-                <div class="fg"><label>تاريخ القيد</label><input id="je_date" type="date" /></div>
-                <div class="fg"><label>العملة</label><select id="je_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
+                <div class="fg"><label for="je_date">تاريخ القيد</label><input id="je_date" type="date" /></div>
+                <div class="fg"><label for="je_cur">العملة</label><select id="je_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
               </div>
-              <div class="fg"><label>البيان / الوصف</label><input id="je_desc" placeholder="قيد تسوية أو ضخ رأس مال" /></div>
+              <div class="fg"><label for="je_desc">البيان / الوصف</label><input id="je_desc" placeholder="قيد تسوية أو ضخ رأس مال" /></div>
               <div class="r2">
-                <div class="fg"><label>الحساب المدين (Debit)</label><select id="je_dr_acct"></select></div>
-                <div class="fg"><label>الحساب الدائن (Credit)</label><select id="je_cr_acct"></select></div>
+                <div class="fg"><label for="je_dr_acct">الحساب المدين (Debit)</label><select id="je_dr_acct"></select></div>
+                <div class="fg"><label for="je_cr_acct">الحساب الدائن (Credit)</label><select id="je_cr_acct"></select></div>
               </div>
-              <div class="fg"><label>المبلغ المتوازن</label><input id="je_amt" type="number" step="0.01" min="0.01" placeholder="0.00" /></div>
+              <div class="fg"><label for="je_amt">المبلغ المتوازن</label><input id="je_amt" type="number" step="0.01" min="0.01" placeholder="0.00" /></div>
               <button class="btn" onclick="postManualJournal()">ترحيل القيد المحاسبي</button>
             </div>
           </div>
@@ -948,8 +948,8 @@ UI_HTML = """<!DOCTYPE html>
             <div class="g-split">
               <div class="pnl" id="pnl_close_period">
                 <h2><span class="pnl-title-left">إغلاق فترة محاسبية (CEO)</span></h2>
-                <div class="fg"><label>الفترة (YYYY-MM)</label><input id="per_code" placeholder="2026-12" /></div>
-                <div class="fg"><label>ملاحظة الإغلاق</label><input id="per_note" placeholder="إقفال شهري معتمد" /></div>
+                <div class="fg"><label for="per_code">الفترة (YYYY-MM)</label><input id="per_code" placeholder="2026-12" /></div>
+                <div class="fg"><label for="per_note">ملاحظة الإغلاق</label><input id="per_note" placeholder="إقفال شهري معتمد" /></div>
                 <button class="btn" style="width:100%;" onclick="closePeriod()">إغلاق الفترة نهائياً</button>
               </div>
               <div class="pnl">
@@ -963,10 +963,10 @@ UI_HTML = """<!DOCTYPE html>
             <div class="g-split">
               <div class="pnl">
                 <h2><span class="pnl-title-left">تسجيل مطابقة كشف بنك</span></h2>
-                <div class="fg"><label>الحساب المالي</label><select id="br_acct"></select></div>
+                <div class="fg"><label for="br_acct">الحساب المالي</label><select id="br_acct"></select></div>
                 <div class="r2">
-                  <div class="fg"><label>تاريخ الكشف</label><input id="br_date" type="date" /></div>
-                  <div class="fg"><label>الرصيد الختامي بكشف البنك</label><input id="br_bal" type="number" step="0.01" placeholder="0.00" /></div>
+                  <div class="fg"><label for="br_date">تاريخ الكشف</label><input id="br_date" type="date" /></div>
+                  <div class="fg"><label for="br_bal">الرصيد الختامي بكشف البنك</label><input id="br_bal" type="number" step="0.01" placeholder="0.00" /></div>
                 </div>
                 <button class="btn" style="width:100%;" onclick="runBankRecon()">تنفيذ المطابقة</button>
               </div>
@@ -990,8 +990,8 @@ UI_HTML = """<!DOCTYPE html>
             <div class="pnl" id="pnl_fx">
               <h2><span class="pnl-title-left">تحديث أسعار الصرف (مقابل 1 USD)</span></h2>
               <div class="r2">
-                <div class="fg"><label>العملة</label><select id="fx_cur"><option>SDG</option><option>SAR</option><option>AED</option></select></div>
-                <div class="fg"><label>السعر مقابل 1 USD</label><input id="fx_val" type="number" step="0.0001" placeholder="مثال: 3.75" /></div>
+                <div class="fg"><label for="fx_cur">العملة</label><select id="fx_cur"><option>SDG</option><option>SAR</option><option>AED</option></select></div>
+                <div class="fg"><label for="fx_val">السعر مقابل 1 USD</label><input id="fx_val" type="number" step="0.0001" placeholder="مثال: 3.75" /></div>
               </div>
               <button class="btn" style="width:100%;margin-bottom:14px;" onclick="setFx()">حفظ السعر وتوثيق اللقطة</button>
               <div class="tbl-wrap"><table><thead><tr><th>العملة</th><th>لكل 1 USD</th><th>آخر تحديث</th><th>بواسطة</th></tr></thead><tbody id="tb_fx"></tbody></table></div>
@@ -1000,12 +1000,12 @@ UI_HTML = """<!DOCTYPE html>
             <div class="pnl" id="pnl_hold">
               <h2><span class="pnl-title-left">تحويل الأرباح إلى ARKANOS HOLDING</span></h2>
               <div class="r2">
-                <div class="fg"><label>المبلغ</label><input id="h_amt" type="number" step="0.01" value="1000" /></div>
-                <div class="fg"><label>العملة</label><select id="h_cur"><option>USD</option><option>SAR</option><option>AED</option></select></div>
+                <div class="fg"><label for="h_amt">المبلغ</label><input id="h_amt" type="number" step="0.01" value="1000" /></div>
+                <div class="fg"><label for="h_cur">العملة</label><select id="h_cur"><option>USD</option><option>SAR</option><option>AED</option></select></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>الوجهة</label><select id="h_tgt"><option value="GOLD_RESERVE">احتياطي ذهب</option><option value="WORKING_CAPITAL">رأس مال عامل</option><option value="EXPANSION">توسع</option></select></div>
-                <div class="fg"><label>ملاحظة</label><input id="h_not" placeholder="تسوية شهرية" /></div>
+                <div class="fg"><label for="h_tgt">الوجهة</label><select id="h_tgt"><option value="GOLD_RESERVE">احتياطي ذهب</option><option value="WORKING_CAPITAL">رأس مال عامل</option><option value="EXPANSION">توسع</option></select></div>
+                <div class="fg"><label for="h_not">ملاحظة</label><input id="h_not" placeholder="تسوية شهرية" /></div>
               </div>
               <button class="btn" style="width:100%;margin-bottom:14px;" onclick="addHoldingTransfer()">اعتماد التحويل للقابضة</button>
               <div class="tbl-wrap" id="pnl_transfers"><table><thead><tr><th>الوقت</th><th>المبلغ</th><th>الوجهة</th><th>ملاحظة</th></tr></thead><tbody id="tb_transfers"></tbody></table></div>
@@ -1028,23 +1028,23 @@ UI_HTML = """<!DOCTYPE html>
             <div class="pnl" id="pnl_trip">
               <h2><span class="pnl-title-left">تسجيل رحلة نقل جديدة</span></h2>
               <div class="r2">
-                <div class="fg"><label>لوحة الشاحنة</label><input id="t_plate" placeholder="خ 4521" /></div>
-                <div class="fg"><label>السائق</label><input id="t_driver" placeholder="اسم السائق" /></div>
+                <div class="fg"><label for="t_plate">لوحة الشاحنة</label><input id="t_plate" placeholder="خ 4521" /></div>
+                <div class="fg"><label for="t_driver">السائق</label><input id="t_driver" placeholder="اسم السائق" /></div>
               </div>
-              <div class="fg"><label>المسار</label><input id="t_route" placeholder="بورتسودان -> عطبرة" /></div>
+              <div class="fg"><label for="t_route">المسار</label><input id="t_route" placeholder="بورتسودان -> عطبرة" /></div>
               <div class="r2">
-                <div class="fg"><label>اللترات المحمّلة</label><input id="t_lit" type="number" value="36000" /></div>
-                <div class="fg"><label>ساعات الرحلة</label><input id="t_hrs" type="number" step="0.5" value="18" /></div>
-              </div>
-              <div class="r2">
-                <div class="fg"><label>العملة</label><select id="t_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
-                <div class="fg"><label>النولون</label><input id="t_rev" type="number" step="0.01" value="2500" /></div>
+                <div class="fg"><label for="t_lit">اللترات المحمّلة</label><input id="t_lit" type="number" value="36000" /></div>
+                <div class="fg"><label for="t_hrs">ساعات الرحلة</label><input id="t_hrs" type="number" step="0.5" value="18" /></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>تكلفة الوقود</label><input id="t_fuel" type="number" step="0.01" value="450" /></div>
-                <div class="fg"><label>نثريات السائق</label><input id="t_alw" type="number" step="0.01" value="200" /></div>
+                <div class="fg"><label for="t_cur">العملة</label><select id="t_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
+                <div class="fg"><label for="t_rev">النولون</label><input id="t_rev" type="number" step="0.01" value="2500" /></div>
               </div>
-              <div class="fg"><label>مخصص صيانة (فارغ = 25% تلقائي)</label><input id="t_m" type="number" step="0.01" placeholder="تلقائي 25%" /></div>
+              <div class="r2">
+                <div class="fg"><label for="t_fuel">تكلفة الوقود</label><input id="t_fuel" type="number" step="0.01" value="450" /></div>
+                <div class="fg"><label for="t_alw">نثريات السائق</label><input id="t_alw" type="number" step="0.01" value="200" /></div>
+              </div>
+              <div class="fg"><label for="t_m">مخصص صيانة (فارغ = 25% تلقائي)</label><input id="t_m" type="number" step="0.01" placeholder="تلقائي 25%" /></div>
               <button class="btn" style="width:100%;" onclick="addTrip()">حفظ الرحلة</button>
             </div>
 
@@ -1068,8 +1068,8 @@ UI_HTML = """<!DOCTYPE html>
               <div id="box_add_truck">
                 <h2><span class="pnl-title-left">إضافة شاحنة للأسطول</span></h2>
                 <div class="r2">
-                  <div class="fg"><label>لوحة الشاحنة</label><input id="tk_p" placeholder="خ 9900" /></div>
-                  <div class="fg"><label>دورة الزيت (ساعات)</label><input id="tk_i" type="number" value="200" /></div>
+                  <div class="fg"><label for="tk_p">لوحة الشاحنة</label><input id="tk_p" placeholder="خ 9900" /></div>
+                  <div class="fg"><label for="tk_i">دورة الزيت (ساعات)</label><input id="tk_i" type="number" value="200" /></div>
                 </div>
                 <button class="btn btn-sec" id="btn_add_truck" style="width:100%;" onclick="addTruck()">إضافة شاحنة</button>
               </div>
@@ -1078,14 +1078,14 @@ UI_HTML = """<!DOCTYPE html>
             <div class="pnl" id="pnl_maint">
               <h2><span class="pnl-title-left">تسجيل عملية صيانة</span></h2>
               <div class="r2">
-                <div class="fg"><label>لوحة الشاحنة</label><input id="m_plate" placeholder="خ 4521" /></div>
-                <div class="fg"><label>النوع</label><select id="m_type"><option value="OIL_CHANGE">تغيير زيت</option><option value="TIRES">إطارات</option><option value="BRAKES">فرامل</option><option value="ENGINE">محرك</option><option value="OTHER">أخرى</option></select></div>
+                <div class="fg"><label for="m_plate">لوحة الشاحنة</label><input id="m_plate" placeholder="خ 4521" /></div>
+                <div class="fg"><label for="m_type">النوع</label><select id="m_type"><option value="OIL_CHANGE">تغيير زيت</option><option value="TIRES">إطارات</option><option value="BRAKES">فرامل</option><option value="ENGINE">محرك</option><option value="OTHER">أخرى</option></select></div>
               </div>
               <div class="r2">
-                <div class="fg"><label>التكلفة</label><input id="m_cost" type="number" step="0.01" /></div>
-                <div class="fg"><label>العملة</label><select id="m_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
+                <div class="fg"><label for="m_cost">التكلفة</label><input id="m_cost" type="number" step="0.01" /></div>
+                <div class="fg"><label for="m_cur">العملة</label><select id="m_cur"><option>USD</option><option>SAR</option><option>AED</option><option>SDG</option></select></div>
               </div>
-              <div class="fg"><label>ساعات التشغيل عند الصيانة</label><input id="m_hrs" type="number" step="0.5" value="0" /></div>
+              <div class="fg"><label for="m_hrs">ساعات التشغيل عند الصيانة</label><input id="m_hrs" type="number" step="0.5" value="0" /></div>
               <button class="btn" style="width:100%;" onclick="addMaint()">حفظ الصيانة</button>
             </div>
           </div>
@@ -1152,7 +1152,7 @@ UI_HTML = """<!DOCTYPE html>
                     <button class="btn btn-sec btn-sm" onclick="mfaEnable()">تفعيل MFA</button>
                     <button class="btn btn-neutral btn-sm" onclick="mfaDisable()">تعطيل MFA</button>
                   </div>
-                  <div class="fg"><label>رمز التحقق (6 أرقام من تطبيق المصادقة)</label><input id="mfa_verify_in" maxlength="6" placeholder="123456" /></div>
+                  <div class="fg"><label for="mfa_verify_in">رمز التحقق (6 أرقام من تطبيق المصادقة)</label><input id="mfa_verify_in" maxlength="6" placeholder="123456" /></div>
                   <div id="mfa_setup_out" style="font-size:12px;color:var(--text-sec);word-break:break-all;"></div>
                 </div>
               </div>
@@ -1167,9 +1167,9 @@ UI_HTML = """<!DOCTYPE html>
             <div class="g-split">
               <div class="pnl">
                 <h2><span class="pnl-title-left">إنشاء مستخدم جديد (CEO)</span></h2>
-                <div class="fg"><label>اسم المستخدم</label><input id="nu_name" placeholder="username" /></div>
-                <div class="fg"><label>كلمة المرور (10 أحرف على الأقل)</label><input id="nu_pass" type="password" /></div>
-                <div class="fg"><label>الدور</label><select id="nu_role"><option value="accountant">accountant</option><option value="broker">broker</option><option value="dispatcher">dispatcher</option><option value="holding_ceo">holding_ceo</option></select></div>
+                <div class="fg"><label for="nu_name">اسم المستخدم</label><input id="nu_name" placeholder="username" /></div>
+                <div class="fg"><label for="nu_pass">كلمة المرور (10 أحرف على الأقل)</label><input id="nu_pass" type="password" /></div>
+                <div class="fg"><label for="nu_role">الدور</label><select id="nu_role"><option value="accountant">accountant</option><option value="broker">broker</option><option value="dispatcher">dispatcher</option><option value="holding_ceo">holding_ceo</option></select></div>
                 <button class="btn" style="width:100%;" onclick="createUser()">إنشاء المستخدم</button>
               </div>
               <div class="pnl">

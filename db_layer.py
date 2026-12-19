@@ -12,6 +12,7 @@ Provides a single consistent ACID SQL execution interface across:
 """
 
 import logging
+import json
 import os
 import random
 import re
@@ -283,6 +284,12 @@ class PGConnectionAdapter:
 
         pg_sql = translate_sqlite_sql_to_pg(stripped)
         pg_upper = pg_sql.upper()
+        # Normalize Python dict/list params (e.g. round-tripped JSONB columns) to JSON strings for psycopg
+        if params and any(isinstance(v, (dict, list)) for v in params):
+            params = tuple(
+                json.dumps(v, ensure_ascii=False, default=str) if isinstance(v, (dict, list)) else v
+                for v in params
+            )
         cur = self._conn.cursor()
         self._in_tx = True
         lastrowid = None

@@ -278,6 +278,23 @@ def _run_rw_01_body(monkeypatch, target_pg_url: str):
     )
     assert r_trf.status_code == 200, r_trf.text
 
+    # Outgoing payment + full reversal regression test on live PG17 (verifies JSONB fx_snapshot_json round-trip!)
+    r_p_rev_src = ceo.post(
+        "/api/payments",
+        json={
+            "direction": "OUT", "category": "FUEL", "amount": "1200.00", "currency": "USD",
+            "method": "BANK_TRANSFER", "account_id": usd_bank["id"], "counterparty": "Bunker Test",
+        },
+        headers={**HDR, "Idempotency-Key": f"rw-rev-src-{uuid.uuid4().hex[:8]}"},
+    )
+    assert r_p_rev_src.status_code == 200, r_p_rev_src.text
+    r_rev = ceo.post(
+        f"/api/payments/{r_p_rev_src.json()['id']}/reverse",
+        json={"reason": "PG17 JSONB reversal regression verification"},
+        headers={**HDR, "Idempotency-Key": f"rw-rev-act-{uuid.uuid4().hex[:8]}"},
+    )
+    assert r_rev.status_code == 200, f"PG17 payment reversal failed: {r_rev.status_code} {r_rev.text}"
+
     # Holding transfer + FX update
     r_ht = ceo.post(
         "/api/holding/transfer",

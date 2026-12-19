@@ -6,4 +6,4 @@ cryptography>=42,<55
 psutil>=5.9,<8
 pytest>=8,<10
 hypothesis>=6.100,<7
-psycopg[binary]>=3.2,<4
+psycopg[binary,pool]>=3.2,<4
