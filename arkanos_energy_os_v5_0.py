@@ -39,6 +39,7 @@ import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -239,6 +240,7 @@ METRICS_COUNTERS: dict[str, int] = {
     "server_5xx_errors": 0,
 }
 app = FastAPI(title=APP_TITLE, version=APP_VERSION)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # Strict allowlist CORS (disabled/same-origin by default; wildcard '*' rejected when credentials enabled)
 _ALLOWED_ORIGINS = [
@@ -552,6 +554,33 @@ def init_db():
     with db() as conn:
         c = conn.cursor()
         if is_pg_conn(conn):
+            # Fast-path on already-bootstrapped PostgreSQL (eliminates ~35 cold-start round-trips on serverless)
+            if not RESET_SEED_PASSWORDS:
+                try:
+                    c.execute("SAVEPOINT sp_pg_fast_boot")
+                    boot = c.execute(
+                        """SELECT
+                               (SELECT COUNT(*) FROM users) AS u_cnt,
+                               (SELECT COUNT(*) FROM payment_accounts) AS a_cnt,
+                               (SELECT COUNT(*) FROM gl_accounts) AS g_cnt,
+                               (SELECT COUNT(*) FROM fx_rates) AS f_cnt,
+                               (SELECT COUNT(*) FROM data_sources) AS d_cnt"""
+                    ).fetchone()
+                    c.execute("RELEASE SAVEPOINT sp_pg_fast_boot")
+                    if (
+                        boot
+                        and int(boot["u_cnt"]) >= 4
+                        and int(boot["a_cnt"]) >= 4
+                        and int(boot["g_cnt"]) >= 10
+                        and int(boot["f_cnt"]) >= 3
+                        and int(boot["d_cnt"]) >= 1
+                    ):
+                        return
+                except Exception:
+                    try:
+                        c.execute("ROLLBACK TO SAVEPOINT sp_pg_fast_boot")
+                    except Exception:
+                        pass
             _seed_pg_defaults(conn)
         else:
             try:
@@ -4268,14 +4297,24 @@ def system_metrics(user: dict = Depends(require_role("holding_ceo"))):
 from ui_frontend import UI_HTML
 
 
+_UI_ETAG = f'W/"arkanos-{APP_RELEASE}-{hashlib.sha256(UI_HTML.encode("utf-8")).hexdigest()[:12]}"'
+_UI_CACHE_HEADERS = {
+    "Cache-Control": "public, max-age=60, s-maxage=3600, stale-while-revalidate=86400",
+    "ETag": _UI_ETAG,
+    "Vary": "Accept-Encoding",
+}
+
+
 @app.head("/")
 def home_head():
-    return Response(status_code=200, media_type="text/html; charset=utf-8")
+    return Response(status_code=200, media_type="text/html; charset=utf-8", headers=_UI_CACHE_HEADERS)
 
 
 @app.get("/", response_class=HTMLResponse)
-def home():
-    return UI_HTML
+def home(request: Request):
+    if request.headers.get("if-none-match") == _UI_ETAG:
+        return Response(status_code=304, headers=_UI_CACHE_HEADERS)
+    return HTMLResponse(content=UI_HTML, headers=_UI_CACHE_HEADERS)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,10 @@ Architecture:
   #gl, #fx, #trips, #fleet, #intelligence, #security
 """
 
+import re
 from ui_i18n import build_i18n_js
 
-UI_HTML = """<!DOCTYPE html>
+_RAW_UI_HTML = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
@@ -440,6 +441,20 @@ UI_HTML = """<!DOCTYPE html>
       box-shadow: 0 22px 48px rgba(37, 37, 37, 0.16);
     }
 
+    /* Lightweight Top Progress Bar & Render Containment */
+    #top_loader {
+      position: fixed; top: 0; inset-inline: 0; height: 2.5px; z-index: 200;
+      background: linear-gradient(90deg, var(--gold-light), var(--gold), var(--gold-hover));
+      transform: scaleX(0); transform-origin: right; opacity: 0; pointer-events: none;
+      transition: transform 0.25s ease, opacity 0.2s ease;
+    }
+    [dir="ltr"] #top_loader { transform-origin: left; }
+    #top_loader.active { opacity: 1; transform: scaleX(0.78); }
+    #top_loader.done { opacity: 0; transform: scaleX(1); }
+    .pnl { content-visibility: auto; contain-intrinsic-size: auto 260px; }
+    .page-view.active { animation: fadeInView 0.14s ease-out; }
+    @keyframes fadeInView { from { opacity: 0.4; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
     /* Responsive Breakpoints (Tablet & Mobile) + LTR Support */
     [dir="ltr"] #toast { left: auto; right: 20px; }
     .lang-btn {
@@ -473,6 +488,7 @@ UI_HTML = """<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <div id="top_loader" aria-hidden="true"></div>
   <div id="toast" role="status" aria-live="polite"></div>
 
   <!-- Payment Details Modal -->
@@ -1249,7 +1265,11 @@ UI_HTML = """<!DOCTYPE html>
       $('sidebar_backdrop').classList.toggle('open', !!open);
     }
 
-    function navigate(route, pushHash = true) {
+    const _TAB_TS = { gl: 0, security: 0, intelligence: 0 };
+    const _TAB_TTL_MS = 20000;
+    function _tabFresh(key) { return (Date.now() - (_TAB_TS[key] || 0)) < _TAB_TTL_MS; }
+
+    function navigate(route, pushHash = true, skipLazy = false) {
       if (!ROUTE_META[route]) route = 'overview';
       const navEl = document.querySelector(`.nav-item[data-route="${route}"]`);
       if (navEl && navEl.classList.contains('hidden')) route = 'overview';
@@ -1260,9 +1280,12 @@ UI_HTML = """<!DOCTYPE html>
       $('crumb_title').innerText = translateText(ROUTE_META[route][1]);
       toggleMobileSidebar(false);
       if (pushHash && location.hash !== '#' + route) history.replaceState(null, '', '#' + route);
-      if (route === 'gl') loadGL();
-      if (route === 'security') loadSecurityModule();
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (!skipLazy) {
+        if (route === 'gl' && !_tabFresh('gl')) loadGL();
+        if (route === 'security' && !_tabFresh('security')) loadSecurityModule();
+        if (route === 'intelligence' && !_tabFresh('intelligence')) loadEnterpriseIntel(CUR_ROLE === 'holding_ceo');
+      }
+      window.scrollTo({ top: 0, behavior: 'auto' });
     }
     window.addEventListener('hashchange', () => { const h = location.hash.replace('#', ''); if (h) navigate(h, false); });
 
@@ -1287,23 +1310,40 @@ UI_HTML = """<!DOCTYPE html>
       }
     }
 
+    let _INFLIGHT = 0;
+    function _setLoader(delta) {
+      _INFLIGHT = Math.max(0, _INFLIGHT + delta);
+      const bar = $('top_loader');
+      if (!bar) return;
+      if (_INFLIGHT > 0) { bar.classList.remove('done'); bar.classList.add('active'); }
+      else { bar.classList.remove('active'); bar.classList.add('done'); }
+    }
+
     async function req(url, opts={}) {
       const { headers = {}, ...rest } = opts;
-      const r = await fetch(url, { ...rest, headers: {'Content-Type':'application/json', 'X-Requested-With':'arkanos', ...headers} });
-      if (r.headers.get('X-Arkanos-Read-Only') === 'true') show('readonly_freeze_banner', true);
-      if (r.status === 401 && !url.includes('/auth/login')) {
-        $('app').classList.add('hidden'); $('login_stage').classList.remove('hidden'); throw new Error('انتهت الجلسة');
+      _setLoader(1);
+      try {
+        const r = await fetch(url, { ...rest, headers: {'Content-Type':'application/json', 'X-Requested-With':'arkanos', ...headers} });
+        if (r.headers.get('X-Arkanos-Read-Only') === 'true') show('readonly_freeze_banner', true);
+        if (r.status === 401 && !url.includes('/auth/login')) {
+          $('app').classList.add('hidden'); $('login_stage').classList.remove('hidden'); throw new Error('انتهت الجلسة');
+        }
+        const d = await r.json();
+        if (!r.ok) {
+          const msg = Array.isArray(d.detail) ? 'بيانات غير صالحة: ' + d.detail.map(x => (x.loc||[]).slice(-1)[0]).join('، ') : d.detail;
+          throw new Error(msg || 'خطأ');
+        }
+        return d;
+      } finally {
+        _setLoader(-1);
       }
-      const d = await r.json();
-      if (!r.ok) {
-        const msg = Array.isArray(d.detail) ? 'بيانات غير صالحة: ' + d.detail.map(x => (x.loc||[]).slice(-1)[0]).join('، ') : d.detail;
-        throw new Error(msg || 'خطأ');
-      }
-      return d;
     }
 
     let SSE_ALLOWED = true;
-    async function syncReadOnlyState() {
+    let _HEALTH_SYNCED = false;
+    async function syncReadOnlyState(force = false) {
+      if (_HEALTH_SYNCED && !force) return;
+      _HEALTH_SYNCED = true;
       try {
         const h = await fetch('/api/health').then(r => r.json());
         show('readonly_freeze_banner', Boolean(h && h.read_only_freeze));
@@ -1311,7 +1351,7 @@ UI_HTML = """<!DOCTYPE html>
           SSE_ALLOWED = false;
           if (SSE_SRC) { try { SSE_SRC.close(); } catch (_) {} SSE_SRC = null; }
         }
-      } catch (_) {}
+      } catch (_) { _HEALTH_SYNCED = false; }
     }
 
     async function login() {
@@ -1323,12 +1363,13 @@ UI_HTML = """<!DOCTYPE html>
       try {
         const payload = { username: $('u_in').value, password: $('p_in').value };
         if ($('mfa_in').value.trim()) payload.totp_code = $('mfa_in').value.trim();
-        await req('/api/auth/login', { method:'POST', body: JSON.stringify(payload) });
+        const authRes = await req('/api/auth/login', { method:'POST', body: JSON.stringify(payload) });
+        if (authRes && authRes.role) CUR_ROLE = authRes.role;
         $('p_in').value = ''; $('mfa_in').value = '';
         $('login_stage').classList.add('hidden'); $('app').classList.remove('hidden');
-        await refresh();
         const initial = location.hash.replace('#', '') || 'overview';
-        navigate(initial, false);
+        navigate(initial, false, true);
+        await refresh();
       } catch (e) { toast(e.message); }
       finally {
         if (btn) btn.disabled = false;
@@ -1353,8 +1394,13 @@ UI_HTML = """<!DOCTYPE html>
     function dlPayments() { const qs = paymentFilterParams(); window.location.href = '/api/export/payments.csv' + (qs ? '?' + qs : ''); }
 
     async function refresh() {
+      _TAB_TS.gl = 0; _TAB_TS.security = 0; _TAB_TS.intelligence = 0;
       const disp = $('display_cur').value;
-      const d = await req('/api/dashboard-data?display=' + disp);
+      const prefetchFin = (CUR_ROLE === 'holding_ceo' || CUR_ROLE === 'accountant');
+      const [d, prefetchedFin] = await Promise.all([
+        req('/api/dashboard-data?display=' + disp),
+        prefetchFin ? req('/api/finance?display=' + disp).catch(() => null) : Promise.resolve(null),
+      ]);
       RATES = d.rates; DASH_DEALS = d.deals || [];
       const role = d.user.role; CUR_ROLE = role;
       const ceo = role === 'holding_ceo', broker = role === 'broker', ops = role === 'dispatcher', acc = role === 'accountant';
@@ -1463,11 +1509,11 @@ UI_HTML = """<!DOCTYPE html>
       ).join('') || '<tr><td colspan="4" style="color:var(--text-sec);text-align:center;">لا توجد تحويلات</td></tr>';
 
       loadAlerts();
-      loadEnterpriseIntel(ceo);
       connectLiveEvents();
-      if (ceo || acc) await refreshFinance(d, role);
+      if (ceo || acc) await refreshFinance(d, role, prefetchedFin);
       if (CURRENT_ROUTE === 'gl' && (ceo || acc)) loadGL();
       if (CURRENT_ROUTE === 'security') loadSecurityModule();
+      if (CURRENT_ROUTE === 'intelligence') loadEnterpriseIntel(ceo);
     }
 
     const PAY_RECEIPTS = ['DEAL_RECEIPT', 'FREIGHT_RECEIPT'];
@@ -1550,9 +1596,9 @@ UI_HTML = """<!DOCTYPE html>
     }
     function closePayModal() { $('pay_modal').classList.add('hidden'); }
 
-    async function refreshFinance(d, role) {
+    async function refreshFinance(d, role, preloaded = null) {
       try {
-        const f = await req('/api/finance?display=' + $('display_cur').value);
+        const f = preloaded || await req('/api/finance?display=' + $('display_cur').value);
         FIN = f;
         const mapHtml = (m) => Object.entries(m || {}).map(([c, n]) => `<span class="cur-chip">${esc(Number(n).toLocaleString() + ' ' + c)}</span>`).join(' · ') || '0';
         const miss = (t) => t.missing.length ? ' · بلا سعر: ' + esc(t.missing.join(',')) : '';
@@ -1598,6 +1644,7 @@ UI_HTML = """<!DOCTYPE html>
 
     /* ==================== GENERAL LEDGER MODULE ==================== */
     async function loadGL() {
+      _TAB_TS.gl = Date.now();
       try {
         const [tb, coa, curReg, periods, recon, br, stmts] = await Promise.all([
           req('/api/gl/trial-balance'),
@@ -1687,14 +1734,16 @@ UI_HTML = """<!DOCTYPE html>
 
     /* ==================== SECURITY & ADMIN MODULE ==================== */
     async function loadSecurityModule() {
-      try {
-        const pm = await req('/api/security/permissions');
-        $('my_perms_list').innerHTML = (pm.current_permissions || []).map(p => `<span class="gold-badge">${esc(p)}</span>`).join('');
-      } catch (_) {}
+      _TAB_TS.security = Date.now();
+      const tasks = [
+        req('/api/security/permissions').then(pm => {
+          $('my_perms_list').innerHTML = (pm.current_permissions || []).map(p => `<span class="gold-badge">${esc(p)}</span>`).join('');
+        }).catch(() => {}),
+      ];
       if (CUR_ROLE === 'holding_ceo') {
-        loadUsers();
-        loadSystemMetrics();
+        tasks.push(loadUsers(), loadSystemMetrics());
       }
+      await Promise.all(tasks);
     }
     async function loadUsers() {
       try {
@@ -1779,20 +1828,24 @@ UI_HTML = """<!DOCTYPE html>
     }
 
     async function loadEnterpriseIntel(isCeo) {
-      try {
-        const s = await req('/api/data/sources');
-        $('tb_sources').innerHTML = s.sources.map(x => {
-          const fr = x.freshness || {};
-          const fCls = fr.is_stale ? 'warn' : 'ok';
-          return `<tr><td><strong>${esc(x.name)}</strong></td><td>${esc(x.category)}</td><td><span class="info-badge">${esc(x.status)}</span></td><td><span class="${fCls}">${esc(fr.freshness_state || 'UNVERIFIED')}</span></td><td>${esc(Math.round((x.reliability_score || 0) * 100))}%</td></tr>`;
-        }).join('') || '<tr><td colspan="5" style="color:var(--text-sec);text-align:center;">لا توجد مصادر</td></tr>';
-      } catch (_) {}
+      _TAB_TS.intelligence = Date.now();
+      const tasks = [
+        req('/api/data/sources').then(s => {
+          $('tb_sources').innerHTML = s.sources.map(x => {
+            const fr = x.freshness || {};
+            const fCls = fr.is_stale ? 'warn' : 'ok';
+            return `<tr><td><strong>${esc(x.name)}</strong></td><td>${esc(x.category)}</td><td><span class="info-badge">${esc(x.status)}</span></td><td><span class="${fCls}">${esc(fr.freshness_state || 'UNVERIFIED')}</span></td><td>${esc(Math.round((x.reliability_score || 0) * 100))}%</td></tr>`;
+          }).join('') || '<tr><td colspan="5" style="color:var(--text-sec);text-align:center;">لا توجد مصادر</td></tr>';
+        }).catch(() => {}),
+      ];
       if (isCeo) {
-        try {
-          const a = await req('/api/security/anomalies');
-          $('tb_anomalies').innerHTML = a.anomalies.map(x => `<tr><td>${esc(x.detected_at)}</td><td><strong>${esc(x.rule_code)}</strong></td><td><span class="${x.severity === 'HIGH' || x.severity === 'CRITICAL' ? 'no' : 'warn'}">${esc(x.severity)}</span></td><td>${esc(x.summary)}</td><td>${esc(x.status)}</td><td>${x.status === 'OPEN' ? `<button class="btn btn-sec btn-sm" onclick="resolveAnomaly(${Number(x.id)}, 'RESOLVED')">إغلاق</button> <button class="btn btn-neutral btn-sm" onclick="resolveAnomaly(${Number(x.id)}, 'FALSE_POSITIVE')">كاذب</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="6"><span class="ok">✓ لا توجد أنماط شاذة مفتوحة</span></td></tr>';
-        } catch (_) {}
+        tasks.push(
+          req('/api/security/anomalies').then(a => {
+            $('tb_anomalies').innerHTML = a.anomalies.map(x => `<tr><td>${esc(x.detected_at)}</td><td><strong>${esc(x.rule_code)}</strong></td><td><span class="${x.severity === 'HIGH' || x.severity === 'CRITICAL' ? 'no' : 'warn'}">${esc(x.severity)}</span></td><td>${esc(x.summary)}</td><td>${esc(x.status)}</td><td>${x.status === 'OPEN' ? `<button class="btn btn-sec btn-sm" onclick="resolveAnomaly(${Number(x.id)}, 'RESOLVED')">إغلاق</button> <button class="btn btn-neutral btn-sm" onclick="resolveAnomaly(${Number(x.id)}, 'FALSE_POSITIVE')">كاذب</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="6"><span class="ok">✓ لا توجد أنماط شاذة مفتوحة</span></td></tr>';
+          }).catch(() => {})
+        );
       }
+      await Promise.all(tasks);
     }
 
     async function askAi() {
@@ -1810,13 +1863,15 @@ UI_HTML = """<!DOCTYPE html>
     }
 
     applyI18n(document.body);
+    syncReadOnlyState();
     (async () => {
       try {
-        await req('/api/auth/me');
+        const me = await req('/api/auth/me');
+        if (me && me.role) CUR_ROLE = me.role;
         $('login_stage').classList.add('hidden');
         $('app').classList.remove('hidden');
+        navigate(location.hash.replace('#', '') || 'overview', false, true);
         await refresh();
-        navigate(location.hash.replace('#', '') || 'overview', false);
         applyI18n(document.body);
       } catch (_) {
         applyI18n(document.body);
@@ -1825,3 +1880,23 @@ UI_HTML = """<!DOCTYPE html>
   </script>
 </body>
 </html>""".replace("__I18N_SCRIPT__", build_i18n_js())
+
+
+def _compact_html_markup(html: str) -> str:
+    """Safely trim HTML/CSS comments & leading indentation outside <script> for lighter delivery."""
+    idx = html.find("<script>")
+    if idx == -1:
+        return html
+    head_body, script_tail = html[:idx], html[idx:]
+    head_body = re.sub(r"<!--.*?-->", "", head_body, flags=re.S)
+    head_body = re.sub(
+        r"<style>(.*?)</style>",
+        lambda m: "<style>" + re.sub(r"\s+", " ", re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)).strip() + "</style>",
+        head_body,
+        flags=re.S,
+    )
+    head_body = "\n".join(line.strip() for line in head_body.splitlines() if line.strip())
+    return head_body + "\n" + script_tail
+
+
+UI_HTML = _compact_html_markup(_RAW_UI_HTML)
