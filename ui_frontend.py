@@ -503,9 +503,9 @@ UI_HTML = """<!DOCTYPE html>
       <div class="fg"><label for="u_in">اسم المستخدم</label><input id="u_in" autocomplete="username" placeholder="أدخل اسم المستخدم" /></div>
       <div class="fg"><label for="p_in">كلمة المرور</label><input id="p_in" type="password" autocomplete="current-password" placeholder="أدخل كلمة المرور" onkeydown="if(event.key==='Enter') login()" /></div>
       <div class="fg"><label for="mfa_in">رمز التحقق الثنائي TOTP (عند التفعيل)</label><input id="mfa_in" inputmode="numeric" maxlength="6" placeholder="اختياري — 6 أرقام" onkeydown="if(event.key==='Enter') login()" /></div>
-      <button class="btn" style="width:100%;margin-top:6px;" onclick="login()">
+      <button id="btn_login" class="btn" style="width:100%;margin-top:6px;" onclick="login()">
         <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
-        تسجيل الدخول
+        <span id="btn_login_lbl">تسجيل الدخول</span>
       </button>
     </div>
   </div>
@@ -1302,14 +1302,24 @@ UI_HTML = """<!DOCTYPE html>
       return d;
     }
 
+    let SSE_ALLOWED = true;
     async function syncReadOnlyState() {
       try {
         const h = await fetch('/api/health').then(r => r.json());
         show('readonly_freeze_banner', Boolean(h && h.read_only_freeze));
+        if (h && h.sse_streaming === false) {
+          SSE_ALLOWED = false;
+          if (SSE_SRC) { try { SSE_SRC.close(); } catch (_) {} SSE_SRC = null; }
+        }
       } catch (_) {}
     }
 
     async function login() {
+      const btn = $('btn_login');
+      const lbl = $('btn_login_lbl');
+      if (btn && btn.disabled) return;
+      if (btn) btn.disabled = true;
+      if (lbl) lbl.innerText = t('جاري تسجيل الدخول...', 'Signing in...');
       try {
         const payload = { username: $('u_in').value, password: $('p_in').value };
         if ($('mfa_in').value.trim()) payload.totp_code = $('mfa_in').value.trim();
@@ -1320,6 +1330,10 @@ UI_HTML = """<!DOCTYPE html>
         const initial = location.hash.replace('#', '') || 'overview';
         navigate(initial, false);
       } catch (e) { toast(e.message); }
+      finally {
+        if (btn) btn.disabled = false;
+        if (lbl) lbl.innerText = t('تسجيل الدخول', 'Sign In');
+      }
     }
     async function logout() { await fetch('/api/auth/logout', { method:'POST', headers:{'X-Requested-With':'arkanos'} }); location.reload(); }
     async function backup() { try { const d = await req('/api/system/backup', { method:'POST' }); toast(d.message); } catch (e) { toast(e.message); } }
@@ -1757,7 +1771,7 @@ UI_HTML = """<!DOCTYPE html>
 
     let SSE_SRC = null;
     function connectLiveEvents() {
-      if (SSE_SRC || typeof EventSource === 'undefined') return;
+      if (!SSE_ALLOWED || SSE_SRC || typeof EventSource === 'undefined') return;
       try {
         SSE_SRC = new EventSource('/api/events/stream');
         ['payment.created', 'payment.approved', 'payment.reversed', 'fx.updated', 'market.ingested', 'anomaly.detected'].forEach(ev => SSE_SRC.addEventListener(ev, () => refresh()));

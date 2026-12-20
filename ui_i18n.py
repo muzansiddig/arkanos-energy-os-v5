@@ -623,6 +623,7 @@ def build_i18n_js() -> str:
     }}
 
     let _I18N_APPLYING = false;
+    let _I18N_EVER_EN = false;
     function applyI18n(root = document.body) {{
       if (_I18N_APPLYING || !root) return;
       _I18N_APPLYING = true;
@@ -632,6 +633,8 @@ def build_i18n_js() -> str:
         const btnLabel = LANG === 'en' ? 'العربية' : 'EN';
         const b1 = $('lang_toggle_btn'); if (b1) b1.innerText = btnLabel;
         const b2 = $('login_lang_btn'); if (b2) b2.innerText = btnLabel;
+        if (LANG === 'ar' && !_I18N_EVER_EN) return;
+        if (LANG === 'en') _I18N_EVER_EN = true;
 
         // Attributes: placeholder, title, aria-label
         const attrEls = root.querySelectorAll ? root.querySelectorAll('[placeholder],[title],[aria-label]') : [];

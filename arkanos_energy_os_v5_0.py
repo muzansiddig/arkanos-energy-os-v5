@@ -1121,6 +1121,7 @@ def health_check():
         "durable_multi_instance": info["durable_multi_instance"],
         "session_mode": session_mode,
         "read_only_freeze": READ_ONLY_FREEZE or (os.getenv("ARKANOS_READ_ONLY_FREEZE", "0").strip() == "1"),
+        "sse_streaming": not _IS_VERCEL,
     }
 
 
@@ -3669,7 +3670,7 @@ async def events_stream(
         yield f"event: connected\ndata: {json.dumps({'role': role, 'ts': now_s()})}\n\n"
         for missed in EVENT_BUS.replay_since(last_id, role):
             yield f"id: {missed['id']}\nevent: {missed['type']}\ndata: {json.dumps(missed, ensure_ascii=False)}\n\n"
-        if once:
+        if once or _IS_VERCEL:
             return
         q = EVENT_BUS.subscribe(role)
         try:
@@ -4265,6 +4266,11 @@ def system_metrics(user: dict = Depends(require_role("holding_ceo"))):
 # 9. واجهة التحكم (Web UI — v5.0-ENTERPRISE)
 # ==========================================
 from ui_frontend import UI_HTML
+
+
+@app.head("/")
+def home_head():
+    return Response(status_code=200, media_type="text/html; charset=utf-8")
 
 
 @app.get("/", response_class=HTMLResponse)
