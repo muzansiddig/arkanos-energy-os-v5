@@ -652,15 +652,26 @@ def build_i18n_js() -> str:
 
     let _I18N_APPLYING = false;
     let _I18N_EVER_EN = false;
+    let _i18nObs = null;
+    let _i18nTimer = 0;
+
+    function _obsConnect() {{
+      if (_i18nObs && LANG === 'en' && document.body) {{
+        _i18nObs.observe(document.body, {{ childList: true, subtree: true }});
+      }}
+    }}
+
     function applyI18n(root = document.body) {{
       if (_I18N_APPLYING || !root) return;
       _I18N_APPLYING = true;
+      if (_i18nObs) _i18nObs.disconnect();
       try {{
-        document.documentElement.lang = LANG;
-        document.documentElement.dir = LANG === 'en' ? 'ltr' : 'rtl';
+        const targetDir = LANG === 'en' ? 'ltr' : 'rtl';
+        if (document.documentElement.lang !== LANG) document.documentElement.lang = LANG;
+        if (document.documentElement.dir !== targetDir) document.documentElement.dir = targetDir;
         const btnLabel = LANG === 'en' ? 'العربية' : 'EN';
-        const b1 = $('lang_toggle_btn'); if (b1) b1.innerText = btnLabel;
-        const b2 = $('login_lang_btn'); if (b2) b2.innerText = btnLabel;
+        const b1 = $('lang_toggle_btn'); if (b1 && b1.textContent !== btnLabel) b1.textContent = btnLabel;
+        const b2 = $('login_lang_btn'); if (b2 && b2.textContent !== btnLabel) b2.textContent = btnLabel;
         if (LANG === 'ar' && !_I18N_EVER_EN) return;
         if (LANG === 'en') _I18N_EVER_EN = true;
 
@@ -673,7 +684,10 @@ def build_i18n_js() -> str:
             const key = 'i18nOrig_' + attr.replace('-', '_');
             if (!el.dataset[key] && /[\\u0600-\\u06FF]/.test(cur)) el.dataset[key] = cur;
             const orig = el.dataset[key];
-            if (orig) el.setAttribute(attr, LANG === 'en' ? translateText(orig) : orig);
+            if (orig) {{
+              const nextVal = LANG === 'en' ? translateText(orig) : orig;
+              if (cur !== nextVal) el.setAttribute(attr, nextVal);
+            }}
           }});
         }});
 
@@ -683,6 +697,7 @@ def build_i18n_js() -> str:
         while ((node = walker.nextNode())) {{
           const parent = node.parentElement;
           if (!parent || parent.tagName === 'SCRIPT' || parent.tagName === 'STYLE' || parent.tagName === 'CODE') continue;
+          if (parent.id === 'lang_toggle_btn' || parent.id === 'login_lang_btn') continue;
           const val = node.nodeValue;
           if (!val || !val.trim()) continue;
           if (!node._i18nOrig && /[\\u0600-\\u06FF]/.test(val)) node._i18nOrig = val;
@@ -692,18 +707,21 @@ def build_i18n_js() -> str:
           }}
         }}
       }} finally {{
+        if (_i18nObs) _i18nObs.takeRecords();
         _I18N_APPLYING = false;
+        _obsConnect();
       }}
     }}
 
     async function setLang(next) {{
       LANG = next === 'en' ? 'en' : 'ar';
       try {{ localStorage.setItem('arkanos_lang', LANG); }} catch (_) {{}}
+      if (_i18nObs && LANG !== 'en') _i18nObs.disconnect();
       if (LANG === 'en') await ensureI18nLoaded();
       applyI18n(document.body);
       if (ROUTE_META[CURRENT_ROUTE] && $('crumb_group') && $('crumb_title')) {{
-        $('crumb_group').innerText = translateText(ROUTE_META[CURRENT_ROUTE][0]);
-        $('crumb_title').innerText = translateText(ROUTE_META[CURRENT_ROUTE][1]);
+        $('crumb_group').textContent = translateText(ROUTE_META[CURRENT_ROUTE][0]);
+        $('crumb_title').textContent = translateText(ROUTE_META[CURRENT_ROUTE][1]);
       }}
       if ($('app') && !$('app').classList.contains('hidden')) {{
         refresh().then(() => {{
@@ -718,14 +736,19 @@ def build_i18n_js() -> str:
       setLang(LANG === 'en' ? 'ar' : 'en');
     }}
 
-    if (LANG === 'en') {{
-      ensureI18nLoaded().then(() => applyI18n(document.body));
+    if (typeof MutationObserver !== 'undefined') {{
+      _i18nObs = new MutationObserver(() => {{
+        if (LANG !== 'en' || _I18N_APPLYING) return;
+        if (_i18nTimer) return;
+        _i18nTimer = setTimeout(() => {{
+          _i18nTimer = 0;
+          if (LANG === 'en' && !_I18N_APPLYING) applyI18n(document.body);
+        }}, 40);
+      }});
+      _obsConnect();
     }}
 
-    if (typeof MutationObserver !== 'undefined') {{
-      const _i18nObs = new MutationObserver(() => {{
-        if (LANG === 'en' && !_I18N_APPLYING) applyI18n(document.body);
-      }});
-      _i18nObs.observe(document.body, {{ childList: true, subtree: true }});
+    if (LANG === 'en') {{
+      ensureI18nLoaded().then(() => applyI18n(document.body));
     }}
 """

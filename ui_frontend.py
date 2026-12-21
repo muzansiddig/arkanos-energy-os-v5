@@ -221,8 +221,7 @@ _RAW_UI_HTML = """<!DOCTYPE html>
     .topbar {
       position: sticky; top: 0; z-index: 30;
       height: var(--header-h);
-      background: rgba(255, 255, 255, 0.96);
-      backdrop-filter: blur(8px);
+      background: #FFFFFF;
       border-bottom: 1px solid var(--border);
       padding: 0 22px;
       display: flex; align-items: center; justify-content: space-between; gap: 14px;
