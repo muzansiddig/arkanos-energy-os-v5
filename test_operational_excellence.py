@@ -29,7 +29,10 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 H = {"X-Requested-With": "arkanos"}
-PUBLIC_PATHS = {"/", "/api/health", "/api/health/live", "/api/health/ready", "/api/auth/login", "/api/auth/logout", "/webhook/whatsapp"}
+PUBLIC_PATHS = {
+    "/", "/favicon.ico", "/api/health", "/api/health/live", "/api/health/ready",
+    "/api/auth/login", "/api/auth/logout", "/webhook/whatsapp",
+}
 
 
 def _fresh_ops_app(tmp_path):
@@ -77,7 +80,7 @@ def test_ops_01_complete_api_auth_sweep_and_openapi_contract(tmp_path):
     checked_private = 0
     for r in routes:
         method = sorted(r.methods)[0]
-        if r.path in PUBLIC_PATHS:
+        if r.path in PUBLIC_PATHS or r.path == m.I18N_ASSET_PATH:
             continue
         # Substitute path parameters with safe dummy values
         concrete_path = re.sub(r"\{[^}]+\}", "1", r.path)

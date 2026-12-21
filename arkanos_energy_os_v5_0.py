@@ -35,8 +35,6 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal, Optional, Union
 
-import httpx
-import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -427,6 +425,7 @@ async def notify_ntfy(title_ar: str, body: str, actor: str = "system"):
         return
     dest = f"{NTFY_SERVER.rstrip('/')}/{NTFY_TOPIC}"
     try:
+        import httpx
         validate_outbound_url(dest)
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(
@@ -707,6 +706,16 @@ def _set_session_cookie(response: Response, token: str, max_age: int):
         token,
         path="/",
         httponly=True,
+        samesite="strict",
+        secure=COOKIE_SECURE,
+        max_age=max_age,
+    )
+    # Non-sensitive UI hint so logged-out visitors skip redundant /api/auth/me cold-start probes
+    response.set_cookie(
+        "arkanos_has_session",
+        "1",
+        path="/",
+        httponly=False,
         samesite="strict",
         secure=COOKIE_SECURE,
         max_age=max_age,
@@ -1252,6 +1261,13 @@ def logout(request: Request, response: Response, authorization: Optional[str] = 
         "arkanos_energy_session",
         path="/",
         httponly=True,
+        samesite="strict",
+        secure=COOKIE_SECURE,
+    )
+    response.delete_cookie(
+        "arkanos_has_session",
+        path="/",
+        httponly=False,
         samesite="strict",
         secure=COOKIE_SECURE,
     )
@@ -3126,34 +3142,48 @@ def dashboard_data(display: Currency = "USD", user: dict = Depends(get_current_u
 
         live_trips = "trip_status != 'CANCELLED'"
         live_deals = "docs_stage != 'CANCELLED'"
-        profit_d = cur_map_dec(f"SELECT currency, net_profit FROM trips WHERE {live_trips}")
-        reserve_d = cur_map_dec(f"SELECT currency, maintenance_reserve FROM trips WHERE {live_trips}")
-        maint_d = cur_map_dec("SELECT currency, cost FROM maintenance_logs")
-        trip_col_d = cur_map_dec(f"SELECT currency, payment_collected FROM trips WHERE {live_trips}")
-        deal_paid_d = cur_map_dec(f"SELECT currency, paid_amount FROM deals WHERE {live_deals}")
 
-        comm_d: dict[str, Decimal] = {}
-        for row in conn.execute(
-            f"SELECT currency, volume, commission_or_margin FROM deals WHERE is_qualified = 1 AND {live_deals}"
-        ).fetchall():
-            cur, vol, mrg = row[0], row[1], row[2]
-            comm_d[cur] = q2(comm_d.get(cur, ZERO) + (D(vol) * D(mrg)))
-
-        moved_d = cur_map_dec("SELECT currency, amount FROM holding_transfers")
-        qual_count = conn.execute(f"SELECT COUNT(*) FROM deals WHERE is_qualified = 1 AND {live_deals}").fetchone()[0]
-        active_count = conn.execute("SELECT COUNT(*) FROM trips WHERE trip_status = 'IN_TRANSIT'").fetchone()[0]
-        rates_dec = load_rates_dec(conn)
-        rate_rows = q("SELECT * FROM fx_rates ORDER BY currency")
-
+        # Consolidated single-pass scans (1 query per table instead of 11 redundant full-table scans)
+        profit_d: dict[str, Decimal] = {}
+        reserve_d: dict[str, Decimal] = {}
+        trip_col_d: dict[str, Decimal] = {}
         res_pc: dict[tuple[str, str], Decimal] = {}
+        active_count = 0
         for row in conn.execute(
-            f"SELECT truck_plate, currency, maintenance_reserve FROM trips WHERE {live_trips}"
+            f"SELECT truck_plate, currency, net_profit, maintenance_reserve, payment_collected, trip_status FROM trips WHERE {live_trips}"
         ).fetchall():
-            plate, cur, resv = row[0], row[1], row[2]
+            plate, cur, prof, resv, pcol, st = row[0], row[1], row[2], row[3], row[4], row[5]
+            profit_d[cur] = q2(profit_d.get(cur, ZERO) + D(prof or 0))
+            reserve_d[cur] = q2(reserve_d.get(cur, ZERO) + D(resv or 0))
+            trip_col_d[cur] = q2(trip_col_d.get(cur, ZERO) + D(pcol or 0))
             res_pc[(plate, cur)] = q2(res_pc.get((plate, cur), ZERO) + D(resv or 0))
+            if st == "IN_TRANSIT":
+                active_count += 1
+
+        maint_d: dict[str, Decimal] = {}
         for row in conn.execute("SELECT truck_plate, currency, cost FROM maintenance_logs").fetchall():
             plate, cur, cost = row[0], row[1], row[2]
-            res_pc[(plate, cur)] = q2(res_pc.get((plate, cur), ZERO) - D(cost or 0))
+            c_dec = D(cost or 0)
+            maint_d[cur] = q2(maint_d.get(cur, ZERO) + c_dec)
+            res_pc[(plate, cur)] = q2(res_pc.get((plate, cur), ZERO) - c_dec)
+
+        deal_paid_d: dict[str, Decimal] = {}
+        comm_d: dict[str, Decimal] = {}
+        qual_count = 0
+        for row in conn.execute(
+            f"SELECT currency, paid_amount, volume, commission_or_margin, is_qualified FROM deals WHERE {live_deals}"
+        ).fetchall():
+            cur, paid, vol, mrg, is_q = row[0], row[1], row[2], row[3], row[4]
+            deal_paid_d[cur] = q2(deal_paid_d.get(cur, ZERO) + D(paid or 0))
+            if int(is_q or 0) == 1:
+                qual_count += 1
+                comm_d[cur] = q2(comm_d.get(cur, ZERO) + (D(vol) * D(mrg)))
+
+        moved_d = cur_map_dec("SELECT currency, amount FROM holding_transfers")
+        rate_rows = q("SELECT * FROM fx_rates ORDER BY currency")
+        rates_dec: dict[str, Decimal] = {"USD": Decimal("1")}
+        for rr in rate_rows:
+            rates_dec[str(rr["currency"])] = D(rr["per_usd"])
 
     for t in trucks:
         since = max(ZERO, D(t["operating_hours"]) - D(t["last_service_hours"]))
@@ -4295,14 +4325,33 @@ def system_metrics(user: dict = Depends(require_role("holding_ceo"))):
 # 9. واجهة التحكم (Web UI — v5.0-ENTERPRISE)
 # ==========================================
 from ui_frontend import UI_HTML
+from ui_i18n import I18N_ASSET_HASH, I18N_ASSET_JS, I18N_ASSET_PATH
 
 
 _UI_ETAG = f'W/"arkanos-{APP_RELEASE}-{hashlib.sha256(UI_HTML.encode("utf-8")).hexdigest()[:12]}"'
 _UI_CACHE_HEADERS = {
-    "Cache-Control": "public, max-age=60, s-maxage=3600, stale-while-revalidate=86400",
+    "Cache-Control": "public, max-age=300, s-maxage=86400, stale-while-revalidate=604800",
     "ETag": _UI_ETAG,
     "Vary": "Accept-Encoding",
 }
+_I18N_ETAG = f'W/"i18n-{I18N_ASSET_HASH}"'
+_IMMUTABLE_JS_HEADERS = {
+    "Cache-Control": "public, max-age=31536000, immutable",
+    "ETag": _I18N_ETAG,
+    "Vary": "Accept-Encoding",
+}
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon_ico():
+    return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get(I18N_ASSET_PATH, include_in_schema=False)
+def i18n_asset(request: Request):
+    if request.headers.get("if-none-match") == _I18N_ETAG:
+        return Response(status_code=304, headers=_IMMUTABLE_JS_HEADERS)
+    return Response(content=I18N_ASSET_JS, media_type="application/javascript; charset=utf-8", headers=_IMMUTABLE_JS_HEADERS)
 
 
 @app.head("/")
@@ -4318,4 +4367,5 @@ def home(request: Request):
 
 
 if __name__ == "__main__":
+    import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000)

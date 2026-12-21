@@ -9,6 +9,7 @@ Provides 100% Arabic <-> English translation across:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
 I18N_EN_EXACT: dict[str, str] = {
@@ -548,14 +549,41 @@ I18N_EN_EXACT: dict[str, str] = {
 }
 
 
+def build_i18n_dict_js() -> str:
+    """Return cacheable standalone JS defining the AR->EN translation dictionary."""
+    return "window.__ARKANOS_I18N_EN=" + json.dumps(I18N_EN_EXACT, ensure_ascii=False, separators=(",", ":")) + ";"
+
+
+I18N_ASSET_JS: str = build_i18n_dict_js()
+I18N_ASSET_HASH: str = hashlib.sha256(I18N_ASSET_JS.encode("utf-8")).hexdigest()[:10]
+I18N_ASSET_PATH: str = f"/assets/i18n-{I18N_ASSET_HASH}.js"
+
+
 def build_i18n_js() -> str:
-    """Return the inline JavaScript bilingual AR/EN engine and DOM translator."""
-    exact_json = json.dumps(I18N_EN_EXACT, ensure_ascii=False)
+    """Return the lightweight inline AR/EN runtime; English dictionary loads lazily on demand."""
     return f"""
-    /* ==================== BILINGUAL AR / EN ENGINE ==================== */
+    /* ==================== BILINGUAL AR / EN ENGINE (LAZY DICT) ==================== */
     let LANG = (typeof localStorage !== 'undefined' && localStorage.getItem('arkanos_lang')) || 'ar';
     if (LANG !== 'en' && LANG !== 'ar') LANG = 'ar';
-    const I18N_EN = {exact_json};
+    let I18N_EN = (typeof window !== 'undefined' && window.__ARKANOS_I18N_EN) || {{}};
+    let _I18N_LOAD_PROMISE = null;
+    function ensureI18nLoaded() {{
+      if (Object.keys(I18N_EN).length > 0) return Promise.resolve(I18N_EN);
+      if (typeof window !== 'undefined' && window.__ARKANOS_I18N_EN) {{
+        I18N_EN = window.__ARKANOS_I18N_EN;
+        return Promise.resolve(I18N_EN);
+      }}
+      if (_I18N_LOAD_PROMISE) return _I18N_LOAD_PROMISE;
+      _I18N_LOAD_PROMISE = new Promise((resolve) => {{
+        const sc = document.createElement('script');
+        sc.src = '{I18N_ASSET_PATH}';
+        sc.async = true;
+        sc.onload = () => {{ I18N_EN = window.__ARKANOS_I18N_EN || {{}}; resolve(I18N_EN); }};
+        sc.onerror = () => resolve(I18N_EN);
+        document.head.appendChild(sc);
+      }});
+      return _I18N_LOAD_PROMISE;
+    }}
     const I18N_REGEX = [
       [/^صفقة #(\\d+)/g, 'Deal #$1'],
       [/^رحلة #(\\d+)/g, 'Trip #$1'],
@@ -668,15 +696,16 @@ def build_i18n_js() -> str:
       }}
     }}
 
-    function setLang(next) {{
+    async function setLang(next) {{
       LANG = next === 'en' ? 'en' : 'ar';
       try {{ localStorage.setItem('arkanos_lang', LANG); }} catch (_) {{}}
+      if (LANG === 'en') await ensureI18nLoaded();
       applyI18n(document.body);
-      if (ROUTE_META[CURRENT_ROUTE]) {{
+      if (ROUTE_META[CURRENT_ROUTE] && $('crumb_group') && $('crumb_title')) {{
         $('crumb_group').innerText = translateText(ROUTE_META[CURRENT_ROUTE][0]);
         $('crumb_title').innerText = translateText(ROUTE_META[CURRENT_ROUTE][1]);
       }}
-      if (!$('app').classList.contains('hidden')) {{
+      if ($('app') && !$('app').classList.contains('hidden')) {{
         refresh().then(() => {{
           if (CURRENT_ROUTE === 'gl') loadGL();
           if (CURRENT_ROUTE === 'security') loadSecurityModule();
@@ -687,6 +716,10 @@ def build_i18n_js() -> str:
 
     function toggleLang() {{
       setLang(LANG === 'en' ? 'ar' : 'en');
+    }}
+
+    if (LANG === 'en') {{
+      ensureI18nLoaded().then(() => applyI18n(document.body));
     }}
 
     if (typeof MutationObserver !== 'undefined') {{

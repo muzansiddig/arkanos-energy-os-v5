@@ -19,6 +19,7 @@ _RAW_UI_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23C49230' stroke-width='2'%3E%3Cpolygon points='12 2 2 7 12 12 22 7 12 2'/%3E%3Cpolyline points='2 17 12 22 22 17'/%3E%3Cpolyline points='2 12 12 17 22 12'/%3E%3C/svg%3E" />
   <title>ARKANOS ENERGY OS 5.0-ENTERPRISE</title>
   <style>
     :root {
@@ -526,7 +527,8 @@ _RAW_UI_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Authenticated Enterprise App Shell -->
+  <!-- Authenticated Enterprise App Shell (inert until login for instant first paint) -->
+  <template id="app_tpl">
   <div id="app" class="app-shell hidden">
     <div id="sidebar_backdrop" class="sidebar-backdrop" onclick="toggleMobileSidebar(false)"></div>
 
@@ -1217,11 +1219,21 @@ _RAW_UI_HTML = """<!DOCTYPE html>
       </main>
     </div>
   </div>
+  </template>
 
   <script>
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const $ = (id) => document.getElementById(id);
     const show = (id, on) => { const el = $(id); if (el) el.classList.toggle('hidden', !on); };
+    function mountAppShell() {
+      if ($('app')) return;
+      const tpl = $('app_tpl');
+      if (tpl && tpl.content) {
+        document.body.appendChild(tpl.content.cloneNode(true));
+        tpl.remove();
+        if (LANG === 'en') applyI18n($('app'));
+      }
+    }
 
     let RATES = {}, CUR_ROLE = '', DASH_DEALS = [], FIN = null, CURRENT_ROUTE = 'overview';
     const ROUTE_META = {
@@ -1326,7 +1338,9 @@ _RAW_UI_HTML = """<!DOCTYPE html>
         const r = await fetch(url, { ...rest, headers: {'Content-Type':'application/json', 'X-Requested-With':'arkanos', ...headers} });
         if (r.headers.get('X-Arkanos-Read-Only') === 'true') show('readonly_freeze_banner', true);
         if (r.status === 401 && !url.includes('/auth/login')) {
-          $('app').classList.add('hidden'); $('login_stage').classList.remove('hidden'); throw new Error('انتهت الجلسة');
+          if ($('app')) $('app').classList.add('hidden');
+          $('login_stage').classList.remove('hidden');
+          throw new Error('انتهت الجلسة');
         }
         const d = await r.json();
         if (!r.ok) {
@@ -1366,6 +1380,7 @@ _RAW_UI_HTML = """<!DOCTYPE html>
         const authRes = await req('/api/auth/login', { method:'POST', body: JSON.stringify(payload) });
         if (authRes && authRes.role) CUR_ROLE = authRes.role;
         $('p_in').value = ''; $('mfa_in').value = '';
+        mountAppShell();
         $('login_stage').classList.add('hidden'); $('app').classList.remove('hidden');
         const initial = location.hash.replace('#', '') || 'overview';
         navigate(initial, false, true);
@@ -1863,17 +1878,19 @@ _RAW_UI_HTML = """<!DOCTYPE html>
     }
 
     applyI18n(document.body);
-    syncReadOnlyState();
     (async () => {
+      if (!document.cookie.includes('arkanos_has_session=1')) return;
       try {
         const me = await req('/api/auth/me');
         if (me && me.role) CUR_ROLE = me.role;
+        mountAppShell();
         $('login_stage').classList.add('hidden');
         $('app').classList.remove('hidden');
         navigate(location.hash.replace('#', '') || 'overview', false, true);
         await refresh();
         applyI18n(document.body);
       } catch (_) {
+        document.cookie = 'arkanos_has_session=; Path=/; Max-Age=0; SameSite=Strict';
         applyI18n(document.body);
       }
     })();
@@ -1883,7 +1900,7 @@ _RAW_UI_HTML = """<!DOCTYPE html>
 
 
 def _compact_html_markup(html: str) -> str:
-    """Safely trim HTML/CSS comments & leading indentation outside <script> for lighter delivery."""
+    """Safely trim HTML/CSS comments & excess indentation for lighter delivery."""
     idx = html.find("<script>")
     if idx == -1:
         return html
@@ -1896,7 +1913,14 @@ def _compact_html_markup(html: str) -> str:
         flags=re.S,
     )
     head_body = "\n".join(line.strip() for line in head_body.splitlines() if line.strip())
-    return head_body + "\n" + script_tail
+    # Safely trim leading spaces and standalone full-line // comments inside <script>
+    js_lines = []
+    for ln in script_tail.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("//"):
+            continue
+        js_lines.append(s)
+    return head_body + "\n" + "\n".join(js_lines)
 
 
 UI_HTML = _compact_html_markup(_RAW_UI_HTML)

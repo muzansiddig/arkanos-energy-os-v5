@@ -20,10 +20,13 @@ import tempfile
 from datetime import datetime
 from typing import Optional
 
-from cryptography.fernet import Fernet, InvalidToken
+def _get_fernet():
+    from cryptography.fernet import Fernet, InvalidToken
+    return Fernet, InvalidToken
 
 
 def generate_backup_key() -> str:
+    Fernet, _ = _get_fernet()
     return Fernet.generate_key().decode("ascii")
 
 
@@ -66,6 +69,7 @@ def create_verified_backup(
 
     key = encryption_key if encryption_key is not None else os.getenv("ARKANOS_BACKUP_KEY", "").strip()
     if key:
+        Fernet, _ = _get_fernet()
         fernet = Fernet(key.encode("ascii"))
         with open(raw_path, "rb") as f:
             token = fernet.encrypt(f.read())
@@ -120,6 +124,7 @@ def restore_verified_backup(
             key = encryption_key if encryption_key is not None else os.getenv("ARKANOS_BACKUP_KEY", "").strip()
             if not key:
                 raise RuntimeError("ARKANOS_BACKUP_KEY is required to decrypt encrypted backup")
+            Fernet, InvalidToken = _get_fernet()
             try:
                 blob = Fernet(key.encode("ascii")).decrypt(blob)
             except InvalidToken as exc:
@@ -187,6 +192,7 @@ def create_postgres_backup(
     final_path = raw_path
     key = encryption_key if encryption_key is not None else os.getenv("ARKANOS_BACKUP_KEY", "").strip()
     if key:
+        Fernet, _ = _get_fernet()
         fernet = Fernet(key.encode("ascii"))
         with open(raw_path, "rb") as f:
             token = fernet.encrypt(f.read())
@@ -240,6 +246,7 @@ def restore_postgres_backup(
             key = encryption_key if encryption_key is not None else os.getenv("ARKANOS_BACKUP_KEY", "").strip()
             if not key:
                 raise RuntimeError("ARKANOS_BACKUP_KEY is required to decrypt encrypted backup")
+            Fernet, _ = _get_fernet()
             blob = Fernet(key.encode("ascii")).decrypt(blob)
         with open(temp_dump, "wb") as out:
             out.write(blob)

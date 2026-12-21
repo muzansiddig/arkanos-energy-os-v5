@@ -452,9 +452,17 @@ def test_rw_03_ui_completeness_contract(monkeypatch, tmp_path):
         "changeUserRole", "resolveAnomaly", "readonly_freeze_banner",
         "/api/gl/financial-statements", "/api/accounts/transfer",
         "lang_toggle_btn", "login_lang_btn", "toggleLang", "applyI18n",
-        '[dir="ltr"]', "Executive Dashboard", "General Ledger & Double-Entry Accounting",
+        "ensureI18nLoaded", "app_tpl", '[dir="ltr"]',
     ):
         assert token in html, f"Missing UI operational element: {token}"
+
+    # Verify lazy-loaded immutable English dictionary asset & favicon 204
+    assert cli.get("/favicon.ico").status_code == 204
+    r_i18n = cli.get(app_mod.I18N_ASSET_PATH)
+    assert r_i18n.status_code == 200
+    assert "immutable" in r_i18n.headers.get("cache-control", "")
+    assert "Executive Dashboard" in r_i18n.text
+    assert "General Ledger & Double-Entry Accounting" in r_i18n.text
 
     # Verify English printable documents (?lang=en -> dir="ltr")
     _login(cli, "ceo", app_mod._seed_password("ARKANOS_CEO_PASS", "ceo"))
